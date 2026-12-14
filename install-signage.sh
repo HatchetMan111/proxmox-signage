@@ -3,351 +3,556 @@
 #  🖼️ Proxmox Digital Signage – One-Click Installer
 #  https://github.com/HatchetMan111/proxmox-signage
 #
-#  Installation (auf Proxmox VE als root):
-#    bash <(curl -s https://raw.githubusercontent.com/HatchetMan111/proxmox-signage/main/install-signage.sh)
+#  Installation (auf Proxmox VE als root). Bitte -fsSL verwenden (statt -s),
+#  damit HTTP-/Netzfehler sichtbar werden statt als Shellcode zu enden:
+#    bash <(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/proxmox-signage/main/install-signage.sh)
 #
 #  Mit Optionen:
-#    bash <(curl -s ...) --id 220 --memory 512 --ip 192.168.1.100/24
+#    bash <(curl -fsSL ...) --id 220 --memory 512 --ip 192.168.1.100/24 --gateway 192.168.1.1
 #
-#  Update:
-#    bash <(curl -s ...) --update --id 210
+#  Update / Backup / Deinstallieren / Status:
+#    bash <(curl -fsSL ...) --update --id 210
+#    bash <(curl -fsSL ...) --backup --id 210
+#    bash <(curl -fsSL ...) --uninstall --id 210
+#    bash <(curl -fsSL ...) --status --id 210
 #
-#  Backup (Medien + Konfiguration sichern):
-#    bash <(curl -s ...) --backup --id 210
-#
-#  Deinstallieren:
-#    bash <(curl -s ...) --uninstall --id 210
-#
-#  Status:
-#    bash <(curl -s ...) --status --id 210
+#  Hinweis: Die App-Dateien werden von einem gepinnten Commit geladen
+#  (REPO_REF unten), nicht vom beweglichen "main"-Stand. Mit einem eigenen
+#  Release-Tag/Commit überschreibbar: --ref <tag|commit>
 # =============================================================================
 
 set -euo pipefail
 
-# ── GitHub-Quelle ───────────────────────────────────────────────────────────
-REPO_RAW="https://raw.githubusercontent.com/HatchetMan111/proxmox-signage/main"
+# ── Quelle (gepinnt statt "latest") ───────────────────────────────────────────
+REPO_BASE="https://raw.githubusercontent.com/HatchetMan111/proxmox-signage"
+REPO_REF="40819dc33ad1a4676ac2a3fcd045a722ae6ff837"
 
-# ── Farben & Logging ───────────────────────────────────────────────────────
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
-BLUE='\033[0;34m'; CYAN='\033[0;36m'; NC='\033[0m'; BOLD='\033[1m'
+# ── Farben & Logging ────────────────────────────────────────────────────────
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+    BLUE='\033[0;34m'; CYAN='\033[0;36m'; NC='\033[0m'; BOLD='\033[1m'
+else
+    RED=''; GREEN=''; YELLOW=''; BLUE=''; CYAN=''; NC=''; BOLD=''
+fi
 
-info()  { echo -e "${BLUE}ℹ${NC}  $1"; }
-ok()    { echo -e "${GREEN}✔${NC}  $1"; }
-warn()  { echo -e "${YELLOW}⚠${NC}  $1"; }
-err()   { echo -e "${RED}✘${NC}  $1" >&2; }
-die()   { err "$1"; exit 1; }
-header(){ echo -e "\n${CYAN}${BOLD}━━━ $1 ━━━${NC}"; }
+info()  { echo -e "${BLUE}ℹ${NC}  $*"; }
+ok()    { echo -e "${GREEN}✔${NC}  $*"; }
+warn()  { echo -e "${YELLOW}⚠${NC}  $*"; }
+err()   { echo -e "${RED}✘${NC}  $*" >&2; }
+die()   { err "$*"; exit 1; }
+header(){ echo -e "\n${CYAN}${BOLD}━━━ $* ━━━${NC}"; }
+
+LOG_FILE="$(mktemp /tmp/signage-install-log.XXXXXX.log)"
 
 # ── Defaults ────────────────────────────────────────────────────────────────
 CT_ID=210
 CT_HOSTNAME="signage"
 CT_STORAGE="local-lvm"
+TEMPLATE_STORAGE="local"
 CT_ROOTFS=2
 CT_CORES=1
 CT_MEMORY=256
 CT_SWAP=0
 CT_BRIDGE="vmbr0"
 CT_IP="dhcp"
-CT_PASSWORD="signage"
+CT_GATEWAY=""
+CT_PASSWORD=""
+PASSWORD_SET=false
+ROOT_PW_GENERATED=false
+ADMIN_PASSWORD=""
 CT_TEMPLATE=""
 UNINSTALL=false
 UPDATE=false
 STATUS_CHECK=false
 BACKUP=false
+ASSUME_YES=false
 BACKUP_DIR="/root/signage-backups"
 LOCAL_MODE=false
 APP_SRC=""
 TMP_DIR=""
+LOCK_FILE="/tmp/signage-installer.lock"
+declare -a TMP_DIRS=()
 
-# ── Cleanup ─────────────────────────────────────────────────────────────────
+# ── Cleanup: alle registrierten Temp-Verzeichnisse, auch bei Ctrl-C ─────────
 cleanup() {
-    [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]] && rm -rf "$TMP_DIR"
+    local d
+    for d in "${TMP_DIRS[@]}"; do
+        [[ -n "$d" && -d "$d" ]] && rm -rf -- "$d"
+    done
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
+
+make_tmpdir() {
+    TMPCREATED="$(mktemp -d)"
+    TMP_DIRS+=("$TMPCREATED")
+}
+
+acquire_lock() {
+    # Nur ein mutierender Lauf gleichzeitig (gegen TOCTOU bei der CT-ID).
+    exec 9>"$LOCK_FILE"
+    flock -n 9 || die "Eine andere Signage-Installer-Instanz läuft bereits (Lock: $LOCK_FILE)"
+}
+
+# Befehl ausführen, Ausgabe live zeigen UND ins Log schreiben.
+# Rückgabe = Exit-Status des Befehls (pipefail). In `if` verwenden, wenn
+# ein Fehler behandelt werden soll statt sofort abzubrechen.
+run_logged() {
+    local desc="$1"; shift
+    info "$desc"
+    "$@" 2>&1 | tee -a "$LOG_FILE"
+    return "${PIPESTATUS[0]}"
+}
+
+# Wie run_logged, aber bei Fehler mit Log-Auszug und klarer Meldung abbrechen.
+must() {
+    local desc="$1"; shift
+    if ! run_logged "$desc" "$@"; then
+        echo "── letzte Log-Zeilen ($LOG_FILE):" >&2
+        tail -n 30 "$LOG_FILE" >&2 || true
+        die "$desc fehlgeschlagen. Details oben bzw. in $LOG_FILE"
+    fi
+}
+
+gen_password() { openssl rand -hex 16 2>/dev/null || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 
 # ── Download-Helfer ─────────────────────────────────────────────────────────
 download_file() {
     local url="$1" dest="$2"
     if command -v curl &>/dev/null; then
-        curl -fsSL --connect-timeout 10 --retry 2 "$url" -o "$dest"
+        curl -fsSL --connect-timeout 10 --max-time 180 --retry 2 "$url" -o "$dest"
     elif command -v wget &>/dev/null; then
-        wget -qO "$dest" --timeout=10 --tries=2 "$url"
+        wget -qO "$dest" --tries=2 --timeout=30 --read-timeout=60 "$url"
     else
         die "Weder curl noch wget gefunden. Bitte installieren: apt install curl"
     fi
 }
 
-# ── Argumente parsen ───────────────────────────────────────────────────────
+# ── Argumente parsen ────────────────────────────────────────────────────────
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --id)        CT_ID="$2"; shift 2 ;;
-            --hostname)  CT_HOSTNAME="$2"; shift 2 ;;
-            --storage)   CT_STORAGE="$2"; shift 2 ;;
-            --rootfs)    CT_ROOTFS="$2"; shift 2 ;;
-            --cores)     CT_CORES="$2"; shift 2 ;;
-            --memory)    CT_MEMORY="$2"; shift 2 ;;
-            --swap)      CT_SWAP="$2"; shift 2 ;;
-            --bridge)    CT_BRIDGE="$2"; shift 2 ;;
-            --ip)        CT_IP="$2"; shift 2 ;;
-            --password)  CT_PASSWORD="$2"; shift 2 ;;
-            --template)  CT_TEMPLATE="$2"; shift 2 ;;
+            --id)        [[ $# -lt 2 ]] && die "--id braucht einen Wert (--help für alle Optionen)"; CT_ID="$2"; shift 2 ;;
+            --id=*)      CT_ID="${1#*=}"; shift ;;
+            --hostname)  [[ $# -lt 2 ]] && die "--hostname braucht einen Wert"; CT_HOSTNAME="$2"; shift 2 ;;
+            --hostname=*) CT_HOSTNAME="${1#*=}"; shift ;;
+            --storage)   [[ $# -lt 2 ]] && die "--storage braucht einen Wert"; CT_STORAGE="$2"; shift 2 ;;
+            --storage=*) CT_STORAGE="${1#*=}"; shift ;;
+            --template-storage) [[ $# -lt 2 ]] && die "--template-storage braucht einen Wert"; TEMPLATE_STORAGE="$2"; shift 2 ;;
+            --template-storage=*) TEMPLATE_STORAGE="${1#*=}"; shift ;;
+            --rootfs)    [[ $# -lt 2 ]] && die "--rootfs braucht einen Wert"; CT_ROOTFS="$2"; shift 2 ;;
+            --rootfs=*)  CT_ROOTFS="${1#*=}"; shift ;;
+            --cores)     [[ $# -lt 2 ]] && die "--cores braucht einen Wert"; CT_CORES="$2"; shift 2 ;;
+            --cores=*)   CT_CORES="${1#*=}"; shift ;;
+            --memory)    [[ $# -lt 2 ]] && die "--memory braucht einen Wert"; CT_MEMORY="$2"; shift 2 ;;
+            --memory=*)  CT_MEMORY="${1#*=}"; shift ;;
+            --swap)      [[ $# -lt 2 ]] && die "--swap braucht einen Wert"; CT_SWAP="$2"; shift 2 ;;
+            --swap=*)    CT_SWAP="${1#*=}"; shift ;;
+            --bridge)    [[ $# -lt 2 ]] && die "--bridge braucht einen Wert"; CT_BRIDGE="$2"; shift 2 ;;
+            --bridge=*)  CT_BRIDGE="${1#*=}"; shift ;;
+            --ip)        [[ $# -lt 2 ]] && die '--ip braucht einen Wert (z. B. dhcp oder 192.168.1.100/24)'; CT_IP="$2"; shift 2 ;;
+            --ip=*)      CT_IP="${1#*=}"; shift ;;
+            --gateway)   [[ $# -lt 2 ]] && die "--gateway braucht einen Wert"; CT_GATEWAY="$2"; shift 2 ;;
+            --gateway=*) CT_GATEWAY="${1#*=}"; shift ;;
+            --password)  [[ $# -lt 2 ]] && die "--password braucht einen Wert"; CT_PASSWORD="$2"; PASSWORD_SET=true; shift 2 ;;
+            --password=*) CT_PASSWORD="${1#*=}"; PASSWORD_SET=true; shift ;;
+            --template)  [[ $# -lt 2 ]] && die "--template braucht einen Wert"; CT_TEMPLATE="$2"; shift 2 ;;
+            --template=*) CT_TEMPLATE="${1#*=}"; shift ;;
+            --ref)       [[ $# -lt 2 ]] && die "--ref braucht einen Wert"; REPO_REF="$2"; shift 2 ;;
+            --ref=*)     REPO_REF="${1#*=}"; shift ;;
             --uninstall) UNINSTALL=true; shift ;;
             --update)    UPDATE=true; shift ;;
             --status)    STATUS_CHECK=true; shift ;;
             --backup)    BACKUP=true; shift ;;
-            --backup-dir) BACKUP_DIR="$2"; shift 2 ;;
+            --backup-dir) [[ $# -lt 2 ]] && die "--backup-dir braucht einen Wert"; BACKUP_DIR="$2"; shift 2 ;;
+            --backup-dir=*) BACKUP_DIR="${1#*=}"; shift ;;
             --local)     LOCAL_MODE=true; shift ;;
+            --yes|-y)    ASSUME_YES=true; shift ;;
             --help|-h)   usage; exit 0 ;;
             *)           die "Unbekanntes Argument: $1 (--help für Hilfe)" ;;
         esac
     done
+
+    # Nur ein Modus gleichzeitig
+    local modes=0
+    $UNINSTALL && modes=$((modes+1)); $UPDATE && modes=$((modes+1))
+    $STATUS_CHECK && modes=$((modes+1)); $BACKUP && modes=$((modes+1))
+    [[ $modes -le 1 ]] || die "Modi schließen sich aus (--uninstall/--update/--status/--backup) – bitte nur einen angeben"
 }
 
 usage() {
     cat <<'USAGE'
-🖼️  Proxmox Digital Signage – One-Click Installer
+🖼️  Proxmox Digital Signage – Installer
 
 Usage:
-  bash <(curl -s https://raw.githubusercontent.com/HatchetMan111/proxmox-signage/main/install-signage.sh) [OPTIONS]
+  bash <(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/proxmox-signage/main/install-signage.sh) [OPTIONS]
 
 Options:
-  --id NUM        Container-ID (Default: 210)
-  --hostname TEXT Hostname (Default: signage)
-  --storage TEXT  Proxmox Storage (Default: local-lvm)
-  --rootfs NUM    RootFS in GB (Default: 2)
-  --cores NUM     CPU-Kerne (Default: 1)
-  --memory NUM    RAM in MB (Default: 256)
-  --ip ADDR       Statische IP oder "dhcp" (Default: dhcp)
-  --password TEXT Root-Passwort (Default: signage)
-  --update        App-Dateien aktualisieren (Container bleibt)
-  --backup        Medien + Konfiguration als .tar.gz sichern
-  --backup-dir DIR Zielordner für Backups (Default: /root/signage-backups)
-  --uninstall     Container vollständig entfernen
-  --status        Service-Status anzeigen
-  --local         Lokale Dateien verwenden (statt GitHub-Download)
-  --help          Diese Hilfe
+  --id NUM             Container-ID 100–999999999 (Default: 210; belegt → nächste freie)
+  --hostname TEXT      Hostname (Default: signage)
+  --storage TEXT       Proxmox Storage für RootFS (Default: local-lvm)
+  --template-storage T Storage mit den OS-Templates (Default: local)
+  --template FILE      Template-Datei (Default: debian-12-standard der Host-Architektur)
+  --rootfs NUM         RootFS in GB, min. 2 (Default: 2, empfohlen 4–8)
+  --cores NUM          CPU-Kerne (Default: 1)
+  --memory NUM         RAM in MB, min. 128 (Default: 256)
+  --swap NUM           Swap in MB (Default: 0)
+  --bridge TEXT        Netzwerk-Bridge (Default: vmbr0)
+  --ip ADDR            "dhcp" oder statische IPv4/CIDR, z. B. 192.168.1.100/24 (Default: dhcp)
+  --gateway IP         Pflicht bei statischer --ip (Default-Route des Containers)
+  --password TEXT      Root-Passwort (Default: zufälliges Passwort, wird am Ende gezeigt)
+  --ref REF            Gepinnter App-Stand: Commit oder Release-Tag (Default: fester Commit)
+  --update             App-Dateien aktualisieren (Container bleibt)
+  --backup             Medien + Konfiguration als .tar.gz sichern
+  --backup-dir DIR     Zielordner für Backups (Default: /root/signage-backups)
+  --uninstall          Container vollständig entfernen (mit Rückfrage, --yes überspringt sie)
+  --status             Service-Status anzeigen (Exit ≠ 0, wenn inaktiv/nicht vorhanden)
+  --local              Lokale Dateien verwenden (Script muss als Datei liegen, nicht per curl)
+  --yes, -y            Rückfragen überspringen (Automatisierung)
+  --help               Diese Hilfe
 
 Examples:
-  # Standard-Installation:
-  bash <(curl -s https://raw.githubusercontent.com/HatchetMan111/proxmox-signage/main/install-signage.sh)
-
-  # Mit eigener IP und mehr RAM:
-  bash <(curl -s ...) --id 220 --memory 512 --ip 192.168.1.100/24
-
-  # Update:
-  bash <(curl -s ...) --update --id 210
-
-  # Backup vor einem Update:
-  bash <(curl -s ...) --backup --id 210
-
-  # Deinstallieren:
-  bash <(curl -s ...) --uninstall --id 210
+  bash <(curl -fsSL ...) --id 220 --memory 512 --ip 192.168.1.100/24 --gateway 192.168.1.1
+  bash <(curl -fsSL ...) --update --id 210
+  bash <(curl -fsSL ...) --backup --id 210
+  bash <(curl -fsSL ...) --uninstall --id 210
 USAGE
 }
 
-# ── Voraussetzungen prüfen ─────────────────────────────────────────────────
-check_prerequisites() {
-    header "Prüfe Voraussetzungen"
+# ── Validierung ─────────────────────────────────────────────────────────────
+valid_ipv4() {
+    local ip="$1" a b c d
+    [[ $ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS='.' read -r a b c d <<<"$ip"
+    (( a<=255 && b<=255 && c<=255 && d<=255 ))
+}
 
-    [[ $EUID -ne 0 ]] && die "Bitte als root ausführen (sudo bash ...)"
-    command -v pct &>/dev/null || die "pct nicht gefunden – läuft dieses Script auf einem Proxmox VE Host?"
-    command -v pveam &>/dev/null || die "pveam nicht gefunden – ist Proxmox VE korrekt installiert?"
-
-    # Template automatisch finden
-    if [[ -z "$CT_TEMPLATE" ]]; then
-        local t
-        t=$(pveam list local 2>/dev/null | grep -i "debian-12-standard" | head -1 || true)
-        if [[ -z "$t" ]]; then
-            info "Lade Debian-12-Template herunter (einmalig)..."
-            pveam download local debian-12-standard_12.12-1_amd64.tar.zst 2>&1 | tail -3
-            t=$(pveam list local 2>/dev/null | grep -i "debian-12-standard" | head -1 || true)
-            [[ -z "$t" ]] && die "Kein Debian-12-Template verfügbar.\n  Bitte zuerst: pveam download local debian-12-standard_12.2-1_amd64.tar.zst"
-        fi
-        CT_TEMPLATE=$(echo "$t" | awk '{print $1}')
-        CT_TEMPLATE=$(basename "$CT_TEMPLATE")
+validate_inputs() {
+    if [[ ! $CT_ID =~ ^[0-9]+$ ]] || (( CT_ID<100 || CT_ID>999999999 )); then
+        die "Ungültige Container-ID: '$CT_ID' (Zahl, 100–999999999)"
     fi
-    ok "Template: $CT_TEMPLATE"
-
-    # Container-ID prüfen (nur bei Neuinstallation)
+    [[ $REPO_REF =~ ^[A-Za-z0-9._/-]+$ ]] || die "Ungültige --ref: '$REPO_REF'"
+    # Ressourcen-/Netzwerk-Felder sind nur für die Neuinstallation relevant
     if ! $UNINSTALL && ! $UPDATE && ! $STATUS_CHECK && ! $BACKUP; then
-        local orig_id="$CT_ID"
-        while pct list 2>/dev/null | grep -q "^${CT_ID}\b"; do
-            CT_ID=$((CT_ID + 1))
+        [[ $CT_HOSTNAME =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
+            || die "Ungültiger Hostname: '$CT_HOSTNAME' (Kleinbuchstaben/Ziffern/Bindestrich, max. 63)"
+        for spec in "rootfs:$CT_ROOTFS:2:500" "cores:$CT_CORES:1:64" \
+                    "memory:$CT_MEMORY:128:4194304" "swap:$CT_SWAP:0:4194304"; do
+            local name="${spec%%:*}" rest="${spec#*:}"
+            local val="${rest%%:*}" lo="${rest#*:}" hi="${rest##*:}"
+            lo="${lo%%:*}"
+            if [[ ! $val =~ ^[0-9]+$ ]] || (( val<lo || val>hi )); then
+                die "Ungültiger Wert für --$name: '$val' (Bereich: ${lo}–${hi})"
+            fi
         done
-        if [[ "$CT_ID" != "$orig_id" ]]; then
-            info "Container $orig_id ist belegt – verwende stattdessen ID $CT_ID"
+        [[ $CT_STORAGE =~ ^[A-Za-z0-9_.-]+$ ]] || die "Ungültiger Storage-Name: '$CT_STORAGE'"
+        [[ $TEMPLATE_STORAGE =~ ^[A-Za-z0-9_.-]+$ ]] || die "Ungültiger Template-Storage: '$TEMPLATE_STORAGE'"
+        [[ $CT_BRIDGE =~ ^[A-Za-z0-9_.-]+$ ]] || die "Ungültiger Bridge-Name: '$CT_BRIDGE'"
+        if [[ -n "$CT_TEMPLATE" ]]; then
+            [[ $CT_TEMPLATE =~ ^[A-Za-z0-9._+-]+$ ]] \
+                || die "Ungültiger Template-Dateiname: '$CT_TEMPLATE' (nur Dateiname, ohne Storage/Pfad)"
+        fi
+        if [[ "$CT_IP" != "dhcp" ]]; then
+            [[ $CT_IP =~ ^[^/]+/([0-9]+)$ ]] || die "--ip muss 'dhcp' oder IPv4/CIDR sein, z. B. 192.168.1.100/24 (bekommen: '$CT_IP')"
+            valid_ipv4 "${CT_IP%%/*}" || die "Ungültige IPv4-Adresse in --ip: '$CT_IP'"
+            (( ${CT_IP##*/}>=8 && ${CT_IP##*/}<=32 )) || die "Ungültiger Präfix in --ip: '$CT_IP' (8–32)"
+            [[ -n "$CT_GATEWAY" ]] || die "Statische IP braucht --gateway (sonst hat der Container keine Default-Route und kein Internet/apt)"
+            valid_ipv4 "$CT_GATEWAY" || die "Ungültiges --gateway: '$CT_GATEWAY'"
+        elif [[ -n "$CT_GATEWAY" ]]; then
+            die "--gateway ist nur mit statischer --ip sinnvoll (nicht mit dhcp)"
+        fi
+        if $PASSWORD_SET && [[ ${#CT_PASSWORD} -lt 8 ]]; then
+            die "--password ist zu kurz (mind. 8 Zeichen). Ohne --password wird ein Zufallspasswort erzeugt."
         fi
     fi
 }
 
-# ── Deinstallieren ─────────────────────────────────────────────────────────
+# ── Existenzprüfungen (eine Stelle statt fünfmal pct-list-Grep) ─────────────
+ct_exists()  { pct list 2>/dev/null | awk -v id="$1" '$1==id{f=1} END{exit !f}'; }
+vm_exists()  { qm list 2>/dev/null  | awk -v id="$1" '$1==id{f=1} END{exit !f}'; }
+vmid_taken() { ct_exists "$1" || vm_exists "$1"; }
+ct_running() { pct status "$1" 2>/dev/null | grep -q "running"; }
+
+confirm() {
+    local question="$1"
+    $ASSUME_YES && return 0
+    [[ -t 0 ]] || die "Keine Eingabe möglich (keine TTY) – für Automatisierung --yes verwenden"
+    local ans
+    read -r -p "$question [y/N] " ans
+    [[ "$ans" == "y" || "$ans" == "Y" || "$ans" == "yes" ]]
+}
+
+# ── Voraussetzungen prüfen ──────────────────────────────────────────────────
+check_prerequisites() {
+    header "Prüfe Voraussetzungen"
+    [[ $EUID -ne 0 ]] && die "Bitte als root ausführen (sudo bash ...)"
+    command -v pct &>/dev/null   || die "pct nicht gefunden – läuft dieses Script auf einem Proxmox VE Host?"
+    command -v pveam &>/dev/null || die "pveam nicht gefunden – ist Proxmox VE korrekt installiert?"
+
+    # Template/Storage/Bridge/ID nur für die Neuinstallation prüfen.
+    # (Vorher wurden Templates auch für --uninstall/--status/--backup geladen.)
+    if ! $UNINSTALL && ! $UPDATE && ! $STATUS_CHECK && ! $BACKUP; then
+        local arch
+        case "$(uname -m)" in
+            x86_64|amd64) arch=amd64 ;;
+            aarch64|arm64) arch=arm64 ;;
+            *) die "Nicht unterstützte Host-Architektur: $(uname -m)" ;;
+        esac
+
+        if command -v pvesh &>/dev/null; then
+            pvesh get /storage --output-format json 2>/dev/null \
+                | grep -q "\"storage\"[[:space:]]*:[[:space:]]*\"${CT_STORAGE}\"" \
+                || die "Storage '$CT_STORAGE' nicht gefunden. Vorhandene Pools: pvesh get /storage"
+        fi
+        if command -v ip &>/dev/null; then
+            ip link show "$CT_BRIDGE" &>/dev/null \
+                || die "Netzwerk-Bridge '$CT_BRIDGE' existiert auf diesem Host nicht (ip link prüfen oder --bridge angeben)"
+        fi
+
+        if [[ -z "$CT_TEMPLATE" ]]; then
+            local t=""
+            t=$(pveam list "$TEMPLATE_STORAGE" 2>/dev/null \
+                | awk -v a="$arch" '$1 ~ /debian-12-standard/ && $1 ~ a {print $1}' \
+                | sort -V | tail -1 || true)
+            if [[ -z "$t" ]]; then
+                info "Kein Debian-12-Template ($arch) in '$TEMPLATE_STORAGE' – lade herunter (einmalig, kann ein paar Minuten dauern)..."
+                local avail
+                avail=$(pveam available --section system 2>/dev/null \
+                    | awk -v a="$arch" '$0 ~ /debian-12-standard/ && $0 ~ a {print $NF}' \
+                    | sort -V | tail -1 || true)
+                [[ -n "$avail" ]] || avail="debian-12-standard_12.12-1_${arch}.tar.zst"
+                must "Template $avail herunterladen" pveam download "$TEMPLATE_STORAGE" "$avail"
+                t="$avail"
+            fi
+            CT_TEMPLATE="$(basename "$t")"
+        fi
+        ok "Template: $CT_TEMPLATE"
+
+        local orig_id="$CT_ID"
+        while vmid_taken "$CT_ID"; do
+            CT_ID=$((CT_ID + 1))
+            (( CT_ID<=999999999 )) || die "Keine freie Container-ID im gültigen Bereich gefunden"
+        done
+        if [[ "$CT_ID" != "$orig_id" ]]; then
+            info "ID $orig_id ist belegt (CT oder VM) – verwende stattdessen $CT_ID"
+        fi
+    fi
+    return 0
+}
+
+confirm_install() {
+    cat <<EOF
+Geplante Installation:
+  CT-ID:      $CT_ID
+  Hostname:   $CT_HOSTNAME
+  Storage:    $CT_STORAGE (RootFS ${CT_ROOTFS} GB), Template: $CT_TEMPLATE
+  Ressourcen: ${CT_CORES} Core(s), ${CT_MEMORY} MB RAM, Swap ${CT_SWAP} MB
+  Netzwerk:   Bridge $CT_BRIDGE, IP $CT_IP${CT_GATEWAY:+ , Gateway $CT_GATEWAY}
+  Passwort:   ${PASSWORD_SET:+wie angegeben}${PASSWORD_SET:-wird zufällig erzeugt und am Ende angezeigt}
+EOF
+    confirm "Jetzt installieren?" || die "Abgebrochen"
+}
+
+# ── Deinstallieren ──────────────────────────────────────────────────────────
 do_uninstall() {
     header "Entferne Container $CT_ID"
-    if pct list 2>/dev/null | grep -q "^${CT_ID}\b"; then
-        pct stop "$CT_ID" 2>/dev/null || true
-        sleep 2
-        pct destroy "$CT_ID" --purge 2>/dev/null
-        ok "Container $CT_ID entfernt"
-    else
-        warn "Container $CT_ID existiert nicht"
+    ct_exists "$CT_ID" || die "Container $CT_ID existiert nicht"
+    confirm "Container $CT_ID inkl. aller Medien und Konfiguration endgültig löschen?" \
+        || die "Abgebrochen (nichts gelöscht)"
+
+    if ct_running "$CT_ID"; then
+        must "Container $CT_ID stoppen" pct stop "$CT_ID"
+        local _
+        for _ in $(seq 1 30); do
+            ct_running "$CT_ID" || break
+            sleep 1
+        done
+        ct_running "$CT_ID" && die "Container $CT_ID läuft immer noch – bitte manuell stoppen (pct stop $CT_ID) und erneut versuchen"
     fi
+    must "Container $CT_ID löschen (purge)" pct destroy "$CT_ID" --purge
+    ct_exists "$CT_ID" && die "Container $CT_ID existiert immer noch – Löschung fehlgeschlagen, siehe Log $LOG_FILE"
+    ok "Container $CT_ID entfernt"
     exit 0
 }
 
 # ── Status ──────────────────────────────────────────────────────────────────
 do_status() {
     header "Status: Container $CT_ID"
-    if pct list 2>/dev/null | grep -q "^${CT_ID}\b"; then
-        local state
-        state=$(pct status "$CT_ID" 2>/dev/null || echo "unknown")
-        info "Container: $state"
-        if [[ "$state" == *"running"* ]]; then
-            pct exec "$CT_ID" -- systemctl status signage --no-pager 2>/dev/null || true
+    ct_exists "$CT_ID" || die "Container $CT_ID existiert nicht"
+    local state
+    state=$(pct status "$CT_ID" 2>/dev/null || echo "unknown")
+    info "Container: $state"
+    if [[ "$state" == *"running"* ]]; then
+        pct exec "$CT_ID" -- systemctl status signage --no-pager 2>/dev/null || true
+        if pct exec "$CT_ID" -- systemctl is-active --quiet signage; then
+            ok "signage-Service ist aktiv"
+            exit 0
         fi
-    else
-        warn "Container $CT_ID existiert nicht"
+        err "signage-Service ist NICHT aktiv (prüfe: pct enter $CT_ID && journalctl -u signage)"
+        exit 1
     fi
-    exit 0
+    err "Container läuft nicht"
+    exit 1
 }
 
-# ── App-Dateien laden ──────────────────────────────────────────────────────
+# ── App-Dateien laden ───────────────────────────────────────────────────────
 download_app() {
     header "Lade App-Dateien"
+    local files=(
+        "app.py" "requirements.txt" "static/style.css"
+        "templates/admin.html" "templates/login.html" "templates/player.html"
+    )
 
-    # Lokaler Modus: Dateien liegen neben dem Script
     if $LOCAL_MODE; then
         local script_dir
         script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo ".")"
-        if [[ -f "$script_dir/signage-app/app.py" ]]; then
-            APP_SRC="$script_dir/signage-app"
-            ok "Lokale Dateien: $APP_SRC"
-            return 0
-        fi
-        die "--local: signage-app/ nicht gefunden neben dem Script"
+        # Beim Aufruf per bash <(curl …) ist BASH_SOURCE ein /dev/fd-Pfad –
+        # --local geht nur, wenn dieses Script als reale Datei vorliegt.
+        [[ -d "$script_dir/signage-app" ]] || die "--local: signage-app/ nicht gefunden neben dem Script (Gefunden: $script_dir). --local funktioniert nicht mit bash <(curl …)."
+        APP_SRC="$script_dir/signage-app"
+    else
+        TMP_DIR="$(mktemp -d /tmp/signage-install-XXXXXX)"
+        TMP_DIRS+=("$TMP_DIR")
+        mkdir -p "$TMP_DIR/signage-app/templates" "$TMP_DIR/signage-app/static" "$TMP_DIR/signage-app/media"
+        local base="${REPO_BASE}/${REPO_REF}/signage-app" f
+        for f in "${files[@]}"; do
+            info "  ↓ $f"
+            download_file "${base}/${f}" "$TMP_DIR/signage-app/${f}" \
+                || die "Download fehlgeschlagen: $f\nRepository erreichbar? https://github.com/HatchetMan111/proxmox-signage (Ref: $REPO_REF)"
+        done
+        touch "$TMP_DIR/signage-app/media/.gitkeep"
+        APP_SRC="$TMP_DIR/signage-app"
     fi
 
-    # GitHub-Download
-    TMP_DIR=$(mktemp -d /tmp/signage-install-XXXXXX)
-    mkdir -p "$TMP_DIR/signage-app/templates" \
-             "$TMP_DIR/signage-app/static" \
-             "$TMP_DIR/signage-app/media"
-
-    local base="${REPO_RAW}/signage-app"
-    local files=(
-        "app.py"
-        "requirements.txt"
-        "static/style.css"
-        "templates/admin.html"
-        "templates/login.html"
-        "templates/player.html"
-    )
-
+    # Inhalt prüfen, bevor irgendetwas im Container überschrieben wird
+    local f
     for f in "${files[@]}"; do
-        info "  ↓ $f"
-        if ! download_file "${base}/${f}" "$TMP_DIR/signage-app/${f}"; then
-            die "Download fehlgeschlagen: $f\n  Repository erreichbar? https://github.com/HatchetMan111/proxmox-signage"
-        fi
+        [[ -s "$APP_SRC/$f" ]] || die "App-Datei fehlt oder ist leer: $APP_SRC/$f – Installation abgebrochen, nichts wurde verändert"
     done
-
-    touch "$TMP_DIR/signage-app/media/.gitkeep"
-    APP_SRC="$TMP_DIR/signage-app"
+    if command -v python3 &>/dev/null; then
+        python3 -m py_compile "$APP_SRC/app.py" \
+            || die "app.py ist syntaktisch ungültig (py_compile) – Installation/Update abgebrochen, nichts wurde verändert"
+    fi
     ok "App-Dateien geladen"
 }
 
-# ── Waitress (Produktions-WSGI-Server) ─────────────────────────────────────
-# Flasks eingebauter Dev-Server ist explizit nicht für Produktivbetrieb
-# vorgesehen (nicht threaded per Default -> ein großer Upload blockiert alle
-# Displays gleichzeitig). Waitress ist ein schlanker, reiner Python-WSGI-Server
-# ohne C-Dependencies, passt gut in einen minimalen LXC-Container.
-ensure_waitress_installed() {
-    if pct exec "$CT_ID" -- test -x /usr/bin/waitress-serve 2>/dev/null || \
-       pct exec "$CT_ID" -- test -x /usr/local/bin/waitress-serve 2>/dev/null; then
-        return 0
-    fi
-    info "Installiere Waitress (Produktions-Server)..."
-    if pct exec "$CT_ID" -- apt-get install -y -qq python3-waitress 2>&1 | tail -2; then
-        if pct exec "$CT_ID" -- command -v waitress-serve &>/dev/null; then
-            ok "Waitress installiert (apt)"
-            return 0
-        fi
-    fi
-    warn "python3-waitress nicht über apt verfügbar – installiere über pip"
-    pct exec "$CT_ID" -- pip3 install --break-system-packages -q waitress 2>&1 | tail -3
-    pct exec "$CT_ID" -- command -v waitress-serve &>/dev/null && ok "Waitress installiert (pip)" \
-        || warn "Waitress-Installation fehlgeschlagen – falle auf Flask-Dev-Server zurück"
+# ── Container-Helfer ────────────────────────────────────────────────────────
+ensure_running() {
+    if ct_running "$CT_ID"; then return 0; fi
+    info "Container $CT_ID läuft nicht – starte ihn..."
+    must "Container $CT_ID starten" pct start "$CT_ID"
 }
 
-# Pillow (für automatische Bildkomprimierung beim Upload). Rein optional -
-# app.py fängt ein Fehlen defensiv ab und überspringt die Komprimierung dann
-# einfach, der Upload selbst funktioniert in jedem Fall auch ohne.
-ensure_pillow_installed() {
+wait_network() {
+    info "Warte auf Netzwerk im Container (Default-Route + DNS)..."
+    local i
+    for i in $(seq 1 45); do
+        if pct exec "$CT_ID" -- sh -c 'ip route | grep -q "^default " && getent hosts deb.debian.org >/dev/null 2>&1' 2>/dev/null; then
+            ok "Netzwerk bereit"
+            return 0
+        fi
+        (( i % 10 == 0 )) && info "  … warte noch (${i}s)"
+        sleep 1
+    done
+    local dbg
+    dbg="$(pct exec "$CT_ID" -- sh -c 'ip -br addr; echo ---; ip route' 2>&1 || true)"
+    local gw_hint=""
+    [[ -n "$CT_GATEWAY" ]] && gw_hint=", Gateway '$CT_GATEWAY'"
+    die "Kein nutzbares Netzwerk im Container nach 45s.\n$dbg\nPrüfe: Bridge '$CT_BRIDGE', IP '$CT_IP'${gw_hint}, und ob der Host Internet/DNS hat."
+}
+
+wait_service() {
+    # Poll statt sleep 2: erst is-active, dann echter HTTP-Check durch den Service selbst.
+    local i
+    for i in $(seq 1 30); do
+        if pct exec "$CT_ID" -- systemctl is-active --quiet signage 2>/dev/null \
+           && pct exec "$CT_ID" -- curl -fsS http://127.0.0.1:8080/admin/login >/dev/null 2>&1; then
+            ok "Signage-Service läuft und antwortet auf Port 8080"
+            return 0
+        fi
+        sleep 1
+    done
+    local logs
+    logs="$(pct exec "$CT_ID" -- journalctl -u signage -n 40 --no-pager 2>&1 | tail -40 || true)"
+    err "Signage-Service startet nicht (oder antwortet nicht auf :8080).\nLetzte Journal-Zeilen:\n$logs\nManuell: pct enter $CT_ID && journalctl -u signage"
+    return 1
+}
+
+ensure_python_deps() {
+    # requirements.txt ist die einzige Quelle (gepinnt per Versions-Ranges).
+    # Vorher: apt-flask (2.2.x in Bookworm) parallel zu requirements (>=3) – Widerspruch.
+    must "Python-Abhängigkeiten installieren (requirements.txt)" \
+        pct exec "$CT_ID" -- pip3 install --break-system-packages -q -r "$1"
+    if pct exec "$CT_ID" -- python3 -c "import flask, waitress" 2>/dev/null; then
+        ok "Flask + Waitress verfügbar"
+    else
+        die "Flask/Waitress nach pip-Installation nicht importierbar – Details: pct enter $CT_ID && pip3 list (Log: $LOG_FILE)"
+    fi
+    # Pillow ist optional (Bildkomprimierung); Fehlen ist kein Abbruchgrund.
     if pct exec "$CT_ID" -- python3 -c "import PIL" 2>/dev/null; then
-        return 0
+        ok "Pillow verfügbar"
+    else
+        warn "Pillow nicht verfügbar – Uploads funktionieren trotzdem, nur ohne automatische Bildkomprimierung"
     fi
-    info "Installiere Pillow (Bildkomprimierung)..."
-    if pct exec "$CT_ID" -- apt-get install -y -qq python3-pil 2>&1 | tail -2; then
-        if pct exec "$CT_ID" -- python3 -c "import PIL" 2>/dev/null; then
-            ok "Pillow installiert (apt)"
-            return 0
-        fi
-    fi
-    warn "python3-pil nicht über apt verfügbar – installiere über pip"
-    pct exec "$CT_ID" -- pip3 install --break-system-packages -q Pillow 2>&1 | tail -3
-    pct exec "$CT_ID" -- python3 -c "import PIL" 2>/dev/null && ok "Pillow installiert (pip)" \
-        || warn "Pillow-Installation fehlgeschlagen – Uploads funktionieren trotzdem, nur ohne automatische Komprimierung"
 }
 
-# Container-Zeitzone auf die des Proxmox-Hosts angleichen. Frische Debian-
-# Templates laufen standardmäßig auf UTC - ohne diesen Fix berechnet das
-# Öffnungszeiten-Widget (und jeder Zeitplan) auf Basis von UTC statt der
-# tatsächlichen Ortszeit, was je nach Tageszeit zu falschen "Geschlossen"-
-# Anzeigen führt, obwohl gerade geöffnet ist.
+ensure_app_user() {
+    if ! pct exec "$CT_ID" -- id signage >/dev/null 2>&1; then
+        must "System-User 'signage' anlegen" \
+            pct exec "$CT_ID" -- useradd --system --home-dir /opt/signage --shell /usr/sbin/nologin signage
+    fi
+    must "Rechte für /opt/signage setzen" \
+        pct exec "$CT_ID" -- sh -c 'chgrp signage /opt/signage /opt/signage/media && chmod 2775 /opt/signage && chown signage:signage /opt/signage/media'
+}
+
+# Container-Zeitzone auf die des Proxmox-Hosts angleichen (schlägt sie fehl,
+# ist das ein Warnhinweis, kein Abbruchgrund fürs ganze Update).
 ensure_correct_timezone() {
     local host_tz container_tz
     host_tz=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo "")
     container_tz=$(pct exec "$CT_ID" -- cat /etc/timezone 2>/dev/null || echo "")
     if [[ -n "$host_tz" && "$host_tz" != "$container_tz" ]]; then
         info "Setze Container-Zeitzone auf Host-Zeitzone (${host_tz})..."
-        pct set "$CT_ID" --timezone host 2>&1 | tail -2
-        ok "Zeitzone angeglichen (war zuvor: ${container_tz:-unbekannt})"
+        if run_logged "Zeitzone angleichen" pct set "$CT_ID" --timezone host; then
+            ok "Zeitzone angeglichen (war: ${container_tz:-unbekannt})"
+        else
+            warn "Zeitzone konnte nicht gesetzt werden – ggf. manuell: pct set $CT_ID --timezone host"
+        fi
     fi
 }
 
 # ── systemd-Service schreiben ───────────────────────────────────────────────
-# Gemeinsam von Neuinstallation UND Update genutzt, damit bestehende
-# Container beim --update denselben Fix (Waitress statt Dev-Server) und
-# dieselbe Secret-Handhabung bekommen wie eine Neuinstallation.
-# Ein bereits vorhandenes SIGNAGE_SECRET wird wiederverwendet, NICHT neu
-# generiert – sonst würden bestehende Logins bei jedem Update ungültig.
+# Das SIGNAGE_SECRET liegt in /etc/signage/signage.env (0600, User=signage-
+# Prozess liest die Unit-/Env-Dateien als root beim Start via systemd).
+# Ein vorhandenes Secret wird wiederverwendet, sonst würden alle Logins
+# bei jedem Update ungültig.
 write_systemd_service() {
     local existing_secret=""
-    if pct exec "$CT_ID" -- test -f /etc/systemd/system/signage.service 2>/dev/null; then
-        existing_secret=$(pct exec "$CT_ID" -- grep -oP '(?<=SIGNAGE_SECRET=)\S+' \
-            /etc/systemd/system/signage.service 2>/dev/null || true)
-    fi
-
+    existing_secret="$(pct exec "$CT_ID" -- sh -c \
+        'grep -h "^SIGNAGE_SECRET=" /etc/signage/signage.env /etc/systemd/system/signage.service 2>/dev/null | head -1 | cut -d= -f2-' 2>/dev/null || true)"
+    existing_secret="${existing_secret%\"}"; existing_secret="${existing_secret#\"}"
     local signage_secret="$existing_secret"
-    if [[ -z "$signage_secret" ]]; then
+    if [[ ! "$signage_secret" =~ ^[A-Za-z0-9._/-]{16,}$ ]]; then
         info "Generiere neues Session-Secret..."
-        signage_secret=$(openssl rand -hex 32 2>/dev/null || head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+        signage_secret="$(gen_password)"
+        [[ -n "$signage_secret" ]] || die "Konnte kein Session-Secret erzeugen"
     fi
 
     local use_waitress="false"
-    if pct exec "$CT_ID" -- command -v waitress-serve &>/dev/null; then
-        use_waitress="true"
-    fi
+    pct exec "$CT_ID" -- command -v waitress-serve &>/dev/null && use_waitress="true"
 
-    local svc_tmp
-    svc_tmp=$(mktemp -d)
-
+    make_tmpdir
+    local svc_tmp="$TMPCREATED"
+    cat > "$svc_tmp/signage.env" <<EOF
+SIGNAGE_HOST=0.0.0.0
+SIGNAGE_PORT=8080
+SIGNAGE_SECRET=${signage_secret}
+EOF
     local exec_line
     if [[ "$use_waitress" == "true" ]]; then
         exec_line="/bin/sh -c 'exec waitress-serve --host=\${SIGNAGE_HOST} --port=\${SIGNAGE_PORT} --threads=6 app:app'"
     else
         exec_line="/usr/bin/python3 /opt/signage/app.py"
     fi
-
     cat > "$svc_tmp/signage.service" <<SVCEOF
 [Unit]
 Description=Digital Signage Server
@@ -355,64 +560,145 @@ After=network.target
 
 [Service]
 Type=simple
-User=root
+User=signage
 WorkingDirectory=/opt/signage
+EnvironmentFile=/etc/signage/signage.env
 ExecStart=${exec_line}
 Restart=always
 RestartSec=5
-Environment=SIGNAGE_HOST=0.0.0.0
-Environment=SIGNAGE_PORT=8080
-Environment=SIGNAGE_SECRET=${signage_secret}
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/signage
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
 SVCEOF
-    pct push "$CT_ID" "$svc_tmp/signage.service" /etc/systemd/system/signage.service
-    rm -rf "$svc_tmp"
-
-    pct exec "$CT_ID" -- systemctl daemon-reload
-    pct exec "$CT_ID" -- systemctl enable signage &>/dev/null
-
+    must "Env-Datei (0600) in den Container schreiben" \
+        pct exec "$CT_ID" -- mkdir -p /etc/signage
+    must "Env-Datei kopieren" \
+        pct push "$CT_ID" "$svc_tmp/signage.env" /etc/signage/signage.env --perms 0600
+    must "systemd-Service kopieren" \
+        pct push "$CT_ID" "$svc_tmp/signage.service" /etc/systemd/system/signage.service --perms 0644
+    must "systemd neu laden" pct exec "$CT_ID" -- systemctl daemon-reload
+    must "signage-Service aktivieren (Autostart)" pct exec "$CT_ID" -- systemctl enable signage
     if [[ "$use_waitress" == "true" ]]; then
-        ok "systemd-Service eingerichtet (Waitress, produktionstauglich)"
+        ok "systemd-Service eingerichtet (Waitress)"
     else
-        warn "systemd-Service eingerichtet (Flask-Dev-Server – für Produktivbetrieb eigentlich nicht empfohlen)"
+        warn "systemd-Service ohne Waitress (Flask-Dev-Server) – für Produktivbetrieb eigentlich nicht empfohlen"
     fi
 }
 
-# ── Freien Speicherplatz im Container prüfen ───────────────────────────────
+# Initiales Admin-Passwort: zufällig erzeugen, Hash in die Config schreiben.
+# Das Klartext-Passwort wird nur einmal am Ende angezeigt (Summary).
+set_admin_password() {
+    [[ -n "$ADMIN_PASSWORD" ]] || ADMIN_PASSWORD="$(gen_password)"
+    [[ -n "$ADMIN_PASSWORD" ]] || die "Konnte kein Admin-Passwort erzeugen"
+    make_tmpdir
+    printf '%s' "$ADMIN_PASSWORD" > "$TMPCREATED/admin-pw"
+    chmod 600 "$TMPCREATED/admin-pw"
+    must "Admin-Passwort-Hash setzen" \
+        pct push "$CT_ID" "$TMPCREATED/admin-pw" /tmp/.signage-admin-pw --perms 0600
+    # Hash im Container erzeugen (File enthält das Passwort, wird danach gelöscht)
+    pct exec "$CT_ID" -- python3 -c "
+import json, pathlib
+from werkzeug.security import generate_password_hash
+pw = pathlib.Path('/tmp/.signage-admin-pw').read_text().strip()
+cfg_p = pathlib.Path('/opt/signage/config.json')
+cfg = json.loads(cfg_p.read_text()) if cfg_p.exists() else {}
+cfg['admin_password_hash'] = generate_password_hash(pw)
+cfg['force_password_change'] = False
+tmp = cfg_p.with_suffix('.tmp'); tmp.write_text(json.dumps(cfg, indent=2)); tmp.replace(cfg_p)
+" 2>&1 | tee -a "$LOG_FILE" || { pct exec "$CT_ID" -- rm -f /tmp/.signage-admin-pw; die "Admin-Passwort konnte im Container nicht gesetzt werden (Log: $LOG_FILE)"; }
+    pct exec "$CT_ID" -- rm -f /tmp/.signage-admin-pw
+    must "Config-Rechte setzen" \
+        pct exec "$CT_ID" -- sh -c 'chown signage:signage /opt/signage/config.json && chmod 640 /opt/signage/config.json'
+    ok "Admin-Passwort gesetzt (wird in der Zusammenfassung gezeigt)"
+}
+
+# ── Freien Speicherplatz im Container prüfen ────────────────────────────────
 check_disk_space() {
-    local min_mb="${1:-200}"
-    local avail_mb
+    local min_mb="${1:-1024}" avail_mb
     avail_mb=$(pct exec "$CT_ID" -- df --output=avail -m /opt 2>/dev/null | tail -1 | tr -d ' ' || echo "")
-    if [[ -n "$avail_mb" && "$avail_mb" =~ ^[0-9]+$ && "$avail_mb" -lt "$min_mb" ]]; then
-        warn "Nur noch ${avail_mb} MB frei im Container (Upload-Limit ist 500 MB/Datei)."
-        warn "Ggf. Speicherplatz freigeben oder RootFS vergrößern: pct resize $CT_ID rootfs +2G"
+    if [[ -z "$avail_mb" || ! "$avail_mb" =~ ^[0-9]+$ ]]; then
+        warn "Freier Speicherplatz im Container konnte nicht ermittelt werden"
+        return 0
     fi
+    if (( avail_mb < 200 )); then
+        die "Nur noch ${avail_mb} MB frei im Container – zu wenig für Installation/Uploads (500-MB-Limit pro Datei). Erst Platz schaffen oder vergrößern: pct resize $CT_ID rootfs +2G"
+    elif (( avail_mb < min_mb )); then
+        warn "Nur noch ${avail_mb} MB frei im Container (empfohlen ≥ ${min_mb} MB). Ggf. vergrößern: pct resize $CT_ID rootfs +2G"
+    fi
+}
+
+# ── App-Dateien in den Container pushen (von Install + Update gemeinsam) ────
+push_app_files() {
+    must "Zielverzeichnisse anlegen" \
+        pct exec "$CT_ID" -- mkdir -p /opt/signage/media /opt/signage/templates /opt/signage/static
+    must "app.py kopieren"    pct push "$CT_ID" "$APP_SRC/app.py" /opt/signage/app.py
+    must "requirements.txt kopieren" \
+        pct push "$CT_ID" "$APP_SRC/requirements.txt" /opt/signage/requirements.txt
+    local f count=0
+    for f in "$APP_SRC"/templates/*.html; do
+        [[ -f "$f" ]] || continue
+        must "Template kopieren: $(basename "$f")" \
+            pct push "$CT_ID" "$f" "/opt/signage/templates/$(basename "$f")"
+        count=$((count+1))
+    done
+    (( count>0 )) || die "Keine Templates in $APP_SRC/templates gefunden – Abbruch, nichts weiter verändert"
+    for f in "$APP_SRC"/static/*; do
+        [[ -f "$f" ]] || continue
+        must "Static-Datei kopieren: $(basename "$f")" \
+            pct push "$CT_ID" "$f" "/opt/signage/static/$(basename "$f")"
+    done
 }
 
 # ── Backup ──────────────────────────────────────────────────────────────────
 do_backup() {
     header "Sichere Medien & Konfiguration – Container $CT_ID"
-    pct list 2>/dev/null | grep -q "^${CT_ID}\b" || die "Container $CT_ID existiert nicht"
+    ct_exists "$CT_ID" || die "Container $CT_ID existiert nicht"
+    ct_running "$CT_ID" || die "Container $CT_ID läuft nicht – Backup braucht einen laufenden Container (pct start $CT_ID)"
 
-    mkdir -p "$BACKUP_DIR"
+    ( umask 077; mkdir -p "$BACKUP_DIR" )
     local ts archive
-    ts=$(date +%Y%m%d-%H%M%S)
-    archive="${BACKUP_DIR}/signage-${CT_ID}-${ts}.tar.gz"
+    ts="$(date +%Y%m%d-%H%M%S)"
+    archive="${BACKUP_DIR}/signage-${CT_ID}-${ts}-$$.tar.gz"
+    [[ ! -e "$archive" ]] || die "Backup-Datei existiert bereits: $archive"
+
+    local tmpfile
+    tmpfile="$(pct exec "$CT_ID" -- mktemp /tmp/signage-backup.XXXXXX.tar.gz 2>/dev/null | tr -d '\r\n')"
+    [[ "$tmpfile" == /tmp/signage-backup.*.tar.gz ]] \
+        || die "Konnte Temp-Datei im Container nicht anlegen"
 
     info "Erstelle Archiv im Container..."
-    pct exec "$CT_ID" -- tar -czf /tmp/signage-backup.tar.gz -C /opt/signage media config.json \
-        || die "Backup im Container fehlgeschlagen"
+    local -a tar_args=(-czf "$tmpfile" -C /opt/signage media)
+    if pct exec "$CT_ID" -- test -f /opt/signage/config.json; then
+        tar_args+=(config.json)
+    else
+        warn "config.json fehlt im Container – sichere nur die Medien"
+    fi
+    if ! pct exec "$CT_ID" -- tar "${tar_args[@]}" 2>&1 | tee -a "$LOG_FILE"; then
+        pct exec "$CT_ID" -- rm -f "$tmpfile"
+        die "Backup im Container fehlgeschlagen (Log: $LOG_FILE)"
+    fi
 
     info "Kopiere Archiv auf den Host..."
-    pct pull "$CT_ID" /tmp/signage-backup.tar.gz "$archive" \
-        || die "Kopieren des Backups fehlgeschlagen"
-    pct exec "$CT_ID" -- rm -f /tmp/signage-backup.tar.gz
+    if ! pct pull "$CT_ID" "$tmpfile" "$archive" 2>&1 | tee -a "$LOG_FILE"; then
+        pct exec "$CT_ID" -- rm -f "$tmpfile"
+        rm -f "$archive"
+        die "Kopieren des Backups fehlgeschlagen (Log: $LOG_FILE)"
+    fi
+    pct exec "$CT_ID" -- rm -f "$tmpfile"
+    chmod 600 "$archive"
+
+    # Archiv auf dem Host gegenprüfen – ein abgebrochener Pull darf
+    # nicht als erfolgreiches Backup gelten.
+    tar -tzf "$archive" >/dev/null 2>&1 \
+        || die "Backup-Archiv $archive ist beschädigt/unvollständig (tar-Prüfung fehlgeschlagen) – Datei bleibt zur Kontrolle liegen, gilt NICHT als erfolgreiches Backup"
 
     local size
     size=$(du -h "$archive" 2>/dev/null | cut -f1)
-    ok "Backup gespeichert: $archive (${size:-?})"
+    ok "Backup gespeichert: $archive (${size:-?}, Rechte 600)"
     echo ""
     echo -e "  ${CYAN}Wiederherstellen:${NC}"
     echo "  pct push $CT_ID $archive /tmp/restore.tar.gz"
@@ -422,76 +708,55 @@ do_backup() {
     exit 0
 }
 
-# ── LXC erstellen ──────────────────────────────────────────────────────────
+# ── LXC erstellen ───────────────────────────────────────────────────────────
 create_container() {
     header "Erstelle LXC-Container (ID: $CT_ID)"
-
-    pct create "$CT_ID" "local:vztmpl/${CT_TEMPLATE}" \
-        --hostname "$CT_HOSTNAME" \
-        --storage "$CT_STORAGE" \
-        --rootfs "${CT_STORAGE}:${CT_ROOTFS}" \
-        --cores "$CT_CORES" \
-        --memory "$CT_MEMORY" \
-        --swap "$CT_SWAP" \
-        --net0 "name=eth0,bridge=${CT_BRIDGE},ip=${CT_IP}" \
-        --password "$CT_PASSWORD" \
-        --unprivileged 1 \
-        --features nesting=1 \
-        --onboot 1 \
-        --start 0 \
-        --timezone host \
-        2>&1 | tail -3
-
+    if ! $PASSWORD_SET; then
+        CT_PASSWORD="$(gen_password)"
+        ROOT_PW_GENERATED=true
+        [[ -n "$CT_PASSWORD" ]] || die "Konnte kein Root-Passwort erzeugen"
+    fi
+    local net0="name=eth0,bridge=${CT_BRIDGE},ip=${CT_IP}"
+    [[ -n "$CT_GATEWAY" ]] && net0="${net0},gw=${CT_GATEWAY}"
+    # Bewusst ohne --features nesting: die App braucht keine Container-in-Container-Features.
+    must "pct create ausführen (kann ein paar Sekunden dauern)" \
+        pct create "$CT_ID" "${TEMPLATE_STORAGE}:vztmpl/${CT_TEMPLATE}" \
+            --hostname "$CT_HOSTNAME" \
+            --storage "$CT_STORAGE" \
+            --rootfs "${CT_STORAGE}:${CT_ROOTFS}" \
+            --cores "$CT_CORES" \
+            --memory "$CT_MEMORY" \
+            --swap "$CT_SWAP" \
+            --net0 "$net0" \
+            --password "$CT_PASSWORD" \
+            --unprivileged 1 \
+            --onboot 1 \
+            --start 0 \
+            --timezone host
     ok "Container $CT_ID erstellt (Zeitzone: identisch zum Proxmox-Host)"
 }
 
-# ── Container einrichten ───────────────────────────────────────────────────
+# ── Container einrichten ────────────────────────────────────────────────────
 setup_container() {
     header "Richte Container ein"
+    must "Container starten" pct start "$CT_ID"
+    wait_network
 
-    pct start "$CT_ID" 2>&1 | tail -2
-    ok "Container gestartet"
+    info "Installiere Python + pip (Flask & Co. kommen aus requirements.txt)..."
+    must "apt-get update" \
+        pct exec "$CT_ID" -- env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    must "Basispakete installieren (kann 1–3 Minuten dauern)" \
+        pct exec "$CT_ID" -- env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pip curl wget
 
-    # Warten auf Netzwerk
-    info "Warte auf Netzwerk..."
-    local i
-    for i in $(seq 1 30); do
-        pct exec "$CT_ID" -- ping -c1 -W1 1.1.1.1 &>/dev/null && break
-        sleep 1
-    done
-
-    # Python + Flask installieren
-    info "Installiere Python + Flask..."
-    pct exec "$CT_ID" -- apt-get update -qq 2>&1 | tail -1
-    pct exec "$CT_ID" -- apt-get install -y -qq \
-        python3 python3-pip python3-flask python3-werkzeug python3-pil curl wget \
-        2>&1 | tail -3
-    ok "Python + Flask installiert"
-
-    ensure_waitress_installed
-    ensure_pillow_installed
+    push_app_files
+    ensure_app_user
+    ensure_python_deps /opt/signage/requirements.txt
     ensure_correct_timezone
-    check_disk_space
+    check_disk_space 1024
 
-    # App-Dateien kopieren
-    info "Kopiere App-Dateien..."
-    pct exec "$CT_ID" -- mkdir -p /opt/signage/media /opt/signage/templates /opt/signage/static
-
-    pct push "$CT_ID" "$APP_SRC/app.py" /opt/signage/app.py
-    pct push "$CT_ID" "$APP_SRC/requirements.txt" /opt/signage/requirements.txt
-
-    for tmpl in "$APP_SRC"/templates/*.html; do
-        [[ -f "$tmpl" ]] && pct push "$CT_ID" "$tmpl" "/opt/signage/templates/$(basename "$tmpl")"
-    done
-    for f in "$APP_SRC"/static/*; do
-        [[ -f "$f" ]] && pct push "$CT_ID" "$f" "/opt/signage/static/$(basename "$f")"
-    done
-    ok "Dateien kopiert"
-
-    # Konfiguration anlegen (nur bei Neuinstallation – --update fasst das nicht an)
-    local svc_tmp
-    svc_tmp=$(mktemp -d)
-    cat > "$svc_tmp/config.json" <<CFGEOF
+    # Konfiguration anlegen (nur Neuinstallation; --update fasst sie nicht an)
+    make_tmpdir
+    cat > "$TMPCREATED/config.json" <<'CFGEOF'
 {
     "display_duration": 8,
     "transition": "fade",
@@ -501,89 +766,123 @@ setup_container() {
     "playlist": []
 }
 CFGEOF
-    pct push "$CT_ID" "$svc_tmp/config.json" /opt/signage/config.json
-    rm -rf "$svc_tmp"
+    must "config.json kopieren" \
+        pct push "$CT_ID" "$TMPCREATED/config.json" /opt/signage/config.json --user signage --group signage --perms 0640
+    set_admin_password
 
     info "Richte systemd-Service ein..."
     write_systemd_service
-    pct exec "$CT_ID" -- systemctl start signage
-
-    sleep 2
-    if pct exec "$CT_ID" -- systemctl is-active --quiet signage; then
-        ok "Signage-Service läuft"
-    else
-        warn "Service läuft nicht – prüfe: pct enter $CT_ID && journalctl -u signage"
-    fi
+    must "signage-Service starten" pct exec "$CT_ID" -- systemctl start signage
+    wait_service || die "Installation unvollständig: Service läuft nicht (siehe Journal oben). Container $CT_ID bleibt bestehen – Fehler beheben und mit --update --id $CT_ID erneut versuchen."
 }
 
-# ── Update (App-Dateien + Retrofit für ältere Installationen) ─────────────
+# ── Update (mit Rollback-Fähigkeit) ─────────────────────────────────────────
 update_container() {
     header "Aktualisiere App in Container $CT_ID"
+    ct_exists "$CT_ID" || die "Container $CT_ID existiert nicht. Bitte zuerst installieren."
 
-    pct list 2>/dev/null | grep -q "^${CT_ID}\b" || \
-        die "Container $CT_ID existiert nicht. Bitte zuerst installieren."
+    local was_running=true
+    ct_running "$CT_ID" || was_running=false
+    ensure_running
+    $was_running || wait_network
+    check_disk_space 1024
 
-    check_disk_space
+    # Sicherheits-Backup der aktuellen App, bevor irgendetwas überschrieben wird
+    local rollback="/tmp/signage-rollback-${CT_ID}-$$.tar.gz"
+    must "Rollback-Backup der aktuellen App erstellen" \
+        pct exec "$CT_ID" -- sh -c "tar -czf $rollback -C /opt/signage app.py requirements.txt templates static 2>/dev/null || tar -czf $rollback -C /opt/signage app.py templates"
+
+    # Genau EINErst Download, hier (nicht zusätzlich in main)
     download_app
 
-    info "Kopiere neue Dateien..."
-    pct push "$CT_ID" "$APP_SRC/app.py" /opt/signage/app.py
-    pct push "$CT_ID" "$APP_SRC/requirements.txt" /opt/signage/requirements.txt
-    for tmpl in "$APP_SRC"/templates/*.html; do
-        [[ -f "$tmpl" ]] && pct push "$CT_ID" "$tmpl" "/opt/signage/templates/$(basename "$tmpl")"
-    done
-    for f in "$APP_SRC"/static/*; do
-        [[ -f "$f" ]] && pct push "$CT_ID" "$f" "/opt/signage/static/$(basename "$f")"
-    done
+    # Reparaturpfad: Wurde die Erstinstallation vor den Basis-Paketen
+    # abgebrochen, fehlen python3/pip3 – ohne sie schlägt der Update
+    # erst spät und kryptisch fehl. Gegebenenfalls nachinstallieren.
+    if ! pct exec "$CT_ID" -- sh -c 'command -v python3 >/dev/null 2>&1 && command -v pip3 >/dev/null 2>&1'; then
+        info "Basis-Pakete fehlen im Container – installiere python3/python3-pip nach…"
+        must "apt-get update (Reparatur)" \
+            pct exec "$CT_ID" -- env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        must "Basispakete installieren (Reparatur)" \
+            pct exec "$CT_ID" -- env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pip
+    fi
 
-    # Retrofit für Container, die mit einer älteren Installer-Version
-    # eingerichtet wurden: Waitress nachrüsten + Service-Unit aktualisieren.
-    # Das vorhandene SIGNAGE_SECRET wird dabei wiederverwendet (siehe
-    # write_systemd_service), bestehende Logins bleiben also gültig.
-    ensure_waitress_installed
-    ensure_pillow_installed
+    # Neue Abhängigkeiten installieren, BEVOR die neue App scharf geschaltet wird.
+    # Die alte App läuft in dieser Zeit noch unverändert im Speicher weiter.
+    must "Neue requirements.txt in den Container kopieren" \
+        pct push "$CT_ID" "$APP_SRC/requirements.txt" /tmp/signage-requirements.txt
+    ensure_python_deps /tmp/signage-requirements.txt
+    pct exec "$CT_ID" -- rm -f /tmp/signage-requirements.txt
+
+    push_app_files
+    ensure_app_user
     ensure_correct_timezone
     write_systemd_service
+    if ! run_logged "signage-Service neu starten" pct exec "$CT_ID" -- systemctl restart signage; then
+        pct exec "$CT_ID" -- sh -c "tar -xzf $rollback -C /opt/signage" || true
+        pct exec "$CT_ID" -- systemctl restart signage || true
+        die "Update fehlgeschlagen (Restart) – alte App-Version wurde zurückgespielt. Details im Log: $LOG_FILE"
+    fi
 
-    pct exec "$CT_ID" -- systemctl restart signage
-    sleep 2
-
-    if pct exec "$CT_ID" -- systemctl is-active --quiet signage; then
-        ok "Update abgeschlossen – Service läuft"
-    else
-        warn "Service läuft nicht nach Update – prüfe: pct enter $CT_ID && journalctl -u signage"
+    if ! wait_service; then
+        warn "Service antwortet nach Update nicht – spiele alte App-Version zurück..."
+        pct exec "$CT_ID" -- sh -c "tar -xzf $rollback -C /opt/signage" || true
+        pct exec "$CT_ID" -- systemctl restart signage || true
+        die "Update fehlgeschlagen (Service startet nicht) – alte App-Version wurde zurückgespielt. Details im Log: $LOG_FILE"
+    fi
+    pct exec "$CT_ID" -- rm -f "$rollback"
+    ok "Update abgeschlossen – Service läuft (Rollback-Backup entfernt)"
+    local upd_ip=""
+    upd_ip="$(pct exec "$CT_ID" -- hostname -I 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -1 || true)"
+    if [[ -n "$upd_ip" ]]; then
+        echo "  Admin: http://${upd_ip}:8080/admin · Player: http://${upd_ip}:8080/player"
     fi
     exit 0
 }
 
-# ── Zusammenfassung ────────────────────────────────────────────────────────
+# ── Zusammenfassung ─────────────────────────────────────────────────────────
 print_summary() {
     header "✅  Digital Signage ist bereit!"
-
-    local ct_ip
+    local ct_ip=""
     if [[ "$CT_IP" == "dhcp" ]]; then
-        ct_ip=$(pct exec "$CT_ID" -- hostname -I 2>/dev/null | awk '{print $1}')
+        for _ in $(seq 1 15); do
+            ct_ip="$(pct exec "$CT_ID" -- hostname -I 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -1 || true)"
+            [[ -n "$ct_ip" ]] && break
+            sleep 1
+        done
     else
         ct_ip="${CT_IP%%/*}"
     fi
-    [[ -z "$ct_ip" ]] && ct_ip="<IP-ADRESSE>"
+    [[ -n "$ct_ip" ]] || ct_ip="<IP-ADRESSE – mit 'pct exec $CT_ID -- ip -4 addr' ermitteln>"
 
     echo ""
     echo -e "  ${GREEN}${BOLD}════════════════════════════════════════════════════════${NC}"
+    echo -e "  ${GREEN}  🖥️  Container: ${CT_ID} (${CT_HOSTNAME})${NC}"
     echo -e "  ${GREEN}  📋 Admin:    http://${ct_ip}:8080/admin${NC}"
     echo -e "  ${GREEN}  📺 Player:   http://${ct_ip}:8080/player${NC}"
     echo -e "  ${GREEN}  🐚 Terminal: pct enter ${CT_ID}${NC}"
     echo -e "  ${GREEN}${BOLD}════════════════════════════════════════════════════════${NC}"
     echo ""
+    echo -e "  ${CYAN}Zugangsdaten (bitte sicher notieren!):${NC}"
+    [[ -n "$ADMIN_PASSWORD" ]] && echo "  • Admin-Login: Passwort $ADMIN_PASSWORD  → http://${ct_ip}:8080/admin (bitte nach erstem Login ggf. ändern)"
+    if $ROOT_PW_GENERATED; then
+        echo "  • Container-root: Passwort $CT_PASSWORD (zufällig erzeugt, bitte ändern: pct enter $CT_ID && passwd)"
+    elif $PASSWORD_SET; then
+        echo "  • Container-root: Passwort wie mit --password gesetzt (bitte bald ändern: pct enter $CT_ID && passwd)"
+    fi
+    echo ""
     echo -e "  ${CYAN}So geht's weiter:${NC}"
     echo "  1. Admin-URL im Browser öffnen → Bilder/Videos hochladen"
     echo "  2. Player-URL auf Tablet/Smart-TV öffnen → Slideshow läuft"
+    echo "  3. Später: Update/Backup/Status mit  --update/--backup/--status --id $CT_ID"
+    echo ""
+    echo "  Installations-Log: $LOG_FILE"
     echo ""
 }
 
 # ── Hauptprogramm ──────────────────────────────────────────────────────────
 main() {
     parse_args "$@"
+    validate_inputs
 
     echo ""
     echo -e "  ${BOLD}🖼️  Proxmox Digital Signage – Installer${NC}"
@@ -592,13 +891,15 @@ main() {
 
     check_prerequisites
 
-    # Sondermodi
-    if $UNINSTALL; then do_uninstall; fi
+    # Sondermodi (jeder beendet selbst; Modus-Ausschluss steht in parse_args)
+    if $UNINSTALL; then acquire_lock; do_uninstall; fi
     if $STATUS_CHECK; then do_status; fi
-    if $BACKUP; then do_backup; fi
-    if $UPDATE; then download_app; update_container; fi
+    if $BACKUP; then acquire_lock; do_backup; fi
+    if $UPDATE; then acquire_lock; update_container; fi
 
     # Standard: Neuinstallation
+    acquire_lock
+    confirm_install
     download_app
     create_container
     setup_container

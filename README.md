@@ -45,7 +45,7 @@ Wir helfen dir, deinen Laden mit verschiedenen Lösungen ins 21. Jahrhundert zu 
 | 🕐 **Live-Uhr** | Optional: Datum + Uhrzeit im Player |
 | 🔧 **REST-API** | Alles programmierbar – für Automationen & eigene Tools |
 | 🐧 **Proxmox LXC** | Minimaler Container (128–256 MB RAM, 1 CPU, 2 GB Disk) |
-| 🚀 **Ein-Befehl-Install** | `bash <(curl -s ...)` auf deinem Proxmox-Host – fertig |
+| 🚀 **Ein-Befehl-Install** | `bash <(curl -fsSL ...)` auf deinem Proxmox-Host – fertig |
 
 ---
 
@@ -54,10 +54,10 @@ Wir helfen dir, deinen Laden mit verschiedenen Lösungen ins 21. Jahrhundert zu 
 ### 1. Auf Proxmox installieren (als root)
 
 ```bash
-bash <(curl -s https://raw.githubusercontent.com/HatchetMan111/proxmox-signage/main/install-signage.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/proxmox-signage/main/install-signage.sh)
 ```
 
-Nach ca. **2 Minuten** erhältst du zwei URLs:
+Nach ca. **2 Minuten** erhältst du zwei URLs sowie die erzeugten Zugangsdaten (Admin- und Root-Passwort werden zufällig erzeugt und nur am Ende gezeigt – bitte notieren!):
 
 ```
 Admin:  http://192.168.x.y:8080/admin
@@ -103,10 +103,11 @@ sudo bash install-signage.sh --id 220 --memory 512 --ip 192.168.1.100/24
 | `--hostname` | `signage` | Hostname des Containers |
 | `--memory` | `256` | RAM in MB |
 | `--storage` | `local-lvm` | Proxmox Storage-Pool |
-| `--rootfs` | `2` | RootFS-Größe in GB |
+| `--rootfs` | `2` | RootFS-Größe in GB (bei vielen/v großen Videos 4–8 empfohlen) |
 | `--cores` | `1` | CPU-Kerne |
-| `--ip` | `dhcp` | Statische IP (z. B. `192.168.1.100/24`) oder DHCP |
-| `--password` | `signage` | Root-Passwort des Containers |
+| `--ip` | `dhcp` | Statische IP (z. B. `192.168.1.100/24`, dann ist `--gateway` nötig) oder DHCP |
+| `--password` | *(zufällig)* | Root-Passwort des Containers (wird am Ende angezeigt, wenn nicht angegeben) |
+| `--gateway` | – | Pflicht bei statischer `--ip` (Default-Route) |
 | `--bridge` | `vmbr0` | Netzwerk-Bridge |
 | `--help` | – | Hilfe anzeigen |
 
