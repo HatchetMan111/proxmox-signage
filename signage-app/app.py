@@ -138,6 +138,32 @@ _last_seen_lock = threading.Lock()
 _last_seen_at: datetime | None = None
 
 
+def _server_timezone_label() -> str:
+    """Anzeigename der Container-Zeitzone (IANA-Name, sonst Kürzel/Offset)."""
+    try:
+        lines = Path("/etc/timezone").read_text(encoding="utf-8").splitlines()
+        if lines and lines[0].strip():
+            return lines[0].strip()
+    except OSError:
+        pass
+    now = datetime.now().astimezone()
+    return now.tzname() or now.strftime("UTC%z")
+
+
+def _server_time_payload(now: datetime | None = None) -> dict:
+    """Uhrzeit des Servers inkl. Zeitzone und ISO-Zeitstempel mit Offset.
+
+    Die Admin-UI tickt damit sekundengenau weiter (statt nur alle 15 s zu
+    springen) und kann die Abweichung zur Browser-Uhr ehrlich anzeigen.
+    """
+    aware = (now or datetime.now()).astimezone()
+    return {
+        "server_time": aware.strftime("%H:%M:%S"),
+        "server_timezone": _server_timezone_label(),
+        "server_now": aware.isoformat(timespec="seconds"),
+    }
+
+
 def _read_config_file() -> dict:
     # deepcopy: die verschachtelten Defaults (playlist, text_slides,
     # opening_hours, …) dürfen NIE von Request-Änderungen mutiert werden –
@@ -605,9 +631,13 @@ def admin():
     # Passwort-Hash nie ins Template geben – auch nicht versehentlich.
     config.pop("admin_password_hash", None)
     config.pop("admin_password", None)
+    server_time = _server_time_payload(now)
     return render_template("admin.html", media=media, config=config, player_url=player_url,
                             playlist_warnings=playlist_warnings, oh_days=oh_days,
-                            oh_display_mode=oh_display_mode)
+                            oh_display_mode=oh_display_mode,
+                            server_time=server_time["server_time"],
+                            server_timezone=server_time["server_timezone"],
+                            server_now=server_time["server_now"])
 
 
 @app.route("/player")
@@ -627,11 +657,13 @@ def api_status():
     with _last_seen_lock:
         seen = _last_seen_at
     now = datetime.now()
-    server_time = now.strftime("%H:%M:%S")
+    payload = _server_time_payload(now)
     if seen is None:
-        return jsonify({"last_seen": None, "seconds_ago": None, "server_time": server_time})
+        payload.update({"last_seen": None, "seconds_ago": None})
+        return jsonify(payload)
     seconds_ago = (now - seen).total_seconds()
-    return jsonify({"last_seen": seen.isoformat(), "seconds_ago": round(seconds_ago), "server_time": server_time})
+    payload.update({"last_seen": seen.isoformat(), "seconds_ago": round(seconds_ago)})
+    return jsonify(payload)
 
 
 @app.route("/api/media", methods=["GET"])

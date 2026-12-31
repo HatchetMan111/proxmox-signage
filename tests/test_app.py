@@ -114,6 +114,37 @@ class AuthTests(Base):
         self.assertNotIn("admin_password_hash", html)
 
 
+class StatusTests(Base):
+    def test_status_exposes_server_time_timezone_and_iso_offset(self):
+        self.write_cfg()
+        self.login()
+        res = self.client.get("/api/status")
+        self.assertEqual(res.status_code, 200)
+        d = res.get_json()
+        self.assertRegex(d["server_time"], r"^\d{2}:\d{2}:\d{2}$")
+        self.assertTrue(d["server_timezone"])
+        self.assertRegex(d["server_now"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$")
+        self.assertIsNone(d["seconds_ago"])
+
+    def test_status_seconds_ago_after_player_poll(self):
+        self.write_cfg()
+        self.login()
+        self.client.get("/api/player/next")
+        d = self.client.get("/api/status").get_json()
+        self.assertIsNotNone(d["seconds_ago"])
+        self.assertGreaterEqual(d["seconds_ago"], 0)
+        self.assertLess(d["seconds_ago"], 5)
+
+    def test_admin_renders_initial_server_time_and_sync_data(self):
+        self.write_cfg()
+        self.login()
+        html = self.client.get("/admin").get_data(as_text=True)
+        self.assertRegex(html, r'id="serverTimeValue">\d{2}:\d{2}:\d{2}<')
+        self.assertIn("data-server-now=", html)
+        self.assertIn("data-server-tz=", html)
+        self.assertNotIn('id="serverTimeValue">–<', html)
+
+
 class PlayerApiTests(Base):
     def test_playlist_get_no_hash_and_no_store(self):
         self.write_cfg()

@@ -451,7 +451,7 @@ input,select,textarea{font-size:16px !important}
         {% endfor %}
       </div>
       <div id="ohPreview" style="font-size:.76rem;color:var(--ink-soft);background:var(--paper);border-radius:6px;padding:.5rem .7rem;margin-top:.4rem"></div>
-      <div id="serverTimeInfo" style="font-size:.72rem;color:var(--ink-faint);margin-top:.4rem">🕐 Server-Zeit: <span id="serverTimeValue">–</span> <span style="cursor:help" title="Stimmt diese Uhrzeit nicht mit deiner tatsächlichen Ortszeit überein, rechnet das Widget falsch. Bei Proxmox-LXC-Containern hilft: pct set &lt;ID&gt; --timezone host">ⓘ stimmt das mit deiner Uhr überein?</span></div>
+      <div id="serverTimeInfo" data-server-now="{{ server_now }}" data-server-time="{{ server_time }}" data-server-tz="{{ server_timezone }}" style="font-size:.72rem;color:var(--ink-faint);margin-top:.4rem">🕐 Server-Zeit: <span id="serverTimeValue">{{ server_time }}</span> <span id="serverTimeZone">({{ server_timezone }})</span> · <span id="serverTimeDiff" style="cursor:help" title="Die Uhrzeit im Signage-Container (Zeitzone {{ server_timezone }}). Weicht sie von deiner Uhr ab, prüfe die Container-Zeitzone (pct set &lt;ID&gt; --timezone host) oder die Host-Uhrzeit (NTP).">wird geprüft …</span></div>
       <button onclick="saveOpeningHours()" class="btn btn-accent" style="margin-top:.5rem;width:100%">💾 Speichern</button>
     </div>
     <div class="card">
@@ -773,11 +773,76 @@ function getOhDay(idx){
   return(open&&close)?{open,close}:null;
 }
 function toMin(s){const[h,m]=s.split(":").map(Number);return h*60+m}
+// Server-Uhr: läuft sekundengenau mit der Uhrzeit im Container (nicht der des Browsers).
+// /api/status liefert server_time, server_now (ISO mit Offset) und server_timezone.
+// Die Wanduhr-Komponenten des Servers werden als UTC-Millis gespeichert und mit
+// performance.now() weitergetickt - so stimmen auch Sekunden und Zeitzonenwechsel.
+let serverClock=null; // {baseMs, basePerf, tz, syncedAt}
+let serverSyncFailed=false;
+function parseServerWall(serverNow,serverTime){
+  if(typeof serverNow==="string"){
+    const m=serverNow.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/);
+    if(m)return Date.UTC(+m[1],+m[2]-1,+m[3],+m[4],+m[5],+m[6]);
+  }
+  if(typeof serverTime==="string"){
+    const p=serverTime.split(":").map(Number);
+    if(p.length===3&&p.every(Number.isFinite)){
+      const d=new Date();
+      return Date.UTC(d.getFullYear(),d.getMonth(),d.getDate(),p[0],p[1],p[2]);
+    }
+  }
+  return null;
+}
+function applyServerClock(d){
+  const wall=parseServerWall(d&&d.server_now,d&&d.server_time);
+  if(wall===null)return false;
+  serverClock={baseMs:wall,basePerf:performance.now(),tz:(d&&d.server_timezone)||"",syncedAt:Date.now()};
+  serverSyncFailed=false;
+  renderServerClock();
+  updateHoursPreview();
+  return true;
+}
+function serverWallNow(){
+  if(!serverClock)return null;
+  return new Date(serverClock.baseMs+(performance.now()-serverClock.basePerf));
+}
+function pad2(n){return String(n).padStart(2,"0")}
+function fmtDrift(sec){
+  const a=Math.abs(sec),sgn=sec>0?"+":"−";
+  if(a<60)return sgn+a+" s";
+  if(a<3600)return sgn+Math.round(a/60)+" Min.";
+  return sgn+(a/3600).toFixed(a%3600===0?0:1)+" Std.";
+}
+function renderServerClock(){
+  const wall=serverWallNow();if(!wall)return;
+  const stv=document.getElementById("serverTimeValue");
+  if(stv)stv.textContent=pad2(wall.getUTCHours())+":"+pad2(wall.getUTCMinutes())+":"+pad2(wall.getUTCSeconds());
+  const zone=document.getElementById("serverTimeZone");
+  if(zone&&serverClock.tz)zone.textContent="("+serverClock.tz+")";
+  const diffEl=document.getElementById("serverTimeDiff");
+  if(!diffEl)return;
+  if(serverSyncFailed&&Date.now()-serverClock.syncedAt>45000){diffEl.textContent="Server nicht erreichbar – Anzeige läuft weiter";return}
+  const now=new Date();
+  const localWall=Date.UTC(now.getFullYear(),now.getMonth(),now.getDate(),now.getHours(),now.getMinutes(),now.getSeconds());
+  const diffSec=Math.round((wall.getTime()-localWall)/1000);
+  if(Math.abs(diffSec)<=1){diffEl.textContent="stimmt mit deiner Uhr überein";return}
+  let hint="";
+  if(Math.abs(diffSec)>=900&&Math.abs(diffSec)%900===0){
+    try{
+      const btz=Intl.DateTimeFormat().resolvedOptions().timeZone||"";
+      if(btz&&serverClock.tz&&btz!==serverClock.tz)hint=" (Server "+serverClock.tz+", Browser "+btz+")";
+    }catch(e){}
+    if(!hint)hint=" (andere Zeitzone?)";
+  }
+  diffEl.textContent="weicht "+fmtDrift(diffSec)+" von deiner Uhr ab"+hint;
+}
 function computeHoursPreview(){
   // Spiegelt compute_hours_status() aus app.py 1:1 (inkl. Mitternacht-Fall), rein clientseitig
-  // für sofortiges Feedback ohne Speichern+Reload.
-  const now=new Date(),t=now.getHours()*60+now.getMinutes();
-  const pyWeekday=(now.getDay()+6)%7; // JS: 0=So..6=Sa -> Python: 0=Mo..6=So
+  // für sofortiges Feedback ohne Speichern+Reload. Nutzt die synchronisierte Server-Uhr,
+  // damit Vorschau und Widget auch bei abweichender Browser-Zeitzone gleich rechnen.
+  const wall=serverWallNow(),src=wall||new Date(),isServer=!!wall;
+  const t=(isServer?src.getUTCHours():src.getHours())*60+(isServer?src.getUTCMinutes():src.getMinutes());
+  const pyWeekday=((isServer?src.getUTCDay():src.getDay())+6)%7; // JS: 0=So..6=Sa -> Python: 0=Mo..6=So
   const today=getOhDay(pyWeekday);
   if(today){
     const o=toMin(today.open),c=toMin(today.close);
@@ -797,11 +862,11 @@ function updateHoursPreview(){
   const mode=document.getElementById("ohDisplayMode").value;
   const computed=computeHoursPreview();
   if(mode==="off"){el.textContent="Wird NICHT angezeigt (Modus: Aus) – würde gerade zeigen: "+computed;return}
-  el.textContent="Vorschau (jetzt): "+computed;
+  el.textContent="Vorschau (Server-Zeit): "+computed;
 }
 document.querySelectorAll("#ohDays input,#ohEnabled,#ohDisplayMode").forEach(inp=>inp.addEventListener("input",updateHoursPreview));
 document.getElementById("ohDisplayMode")?.addEventListener("change",updateHoursPreview);
-updateHoursPreview();
+updateHoursPreview();setInterval(updateHoursPreview,30000);
 async function saveOpeningHours(){
   const enabled=document.getElementById("ohEnabled").checked;
   const hours={};
@@ -825,21 +890,40 @@ async function saveOpeningHours(){
   }catch(e){t("❌ Verbindung",1)}
 }
 
-// Player-Status ("zuletzt online") -- pollt selbst, kein Seiten-Reload nötig
+// Player-Status ("zuletzt online") + Server-Uhr -- pollt selbst, kein Seiten-Reload nötig
 async function pollPlayerStatus(){
   const el=document.getElementById("playerStatus");
   try{
-    const r=await fetch(BASE+"/api/status",{credentials:"include"});
+    const r=await fetch(BASE+"/api/status",{credentials:"include",cache:"no-store"});
+    if(!r.ok){
+      serverSyncFailed=true;
+      if(r.status===401&&el){
+        const dot=el.querySelector(".status-dot"),label=el.querySelector("span:last-child");
+        if(dot)dot.className="status-dot offline";
+        if(label)label.textContent="Sitzung abgelaufen – bitte Seite neu laden";
+      }
+      renderServerClock();
+      return;
+    }
     const d=await r.json();
-    const stv=document.getElementById("serverTimeValue");if(stv)stv.textContent=d.server_time||"–";
+    if(!applyServerClock(d))serverSyncFailed=true;
     if(!el)return;
     const dot=el.querySelector(".status-dot"),label=el.querySelector("span:last-child");
-    if(d.seconds_ago===null){dot.className="status-dot";label.textContent="Player war noch nie online"}
-    else if(d.seconds_ago<90){dot.className="status-dot online";label.textContent="Player online · zuletzt gesehen vor "+d.seconds_ago+"s"}
-    else{dot.className="status-dot offline";const m=Math.round(d.seconds_ago/60);label.textContent="Player offline · zuletzt gesehen vor "+(m<1?d.seconds_ago+"s":m+" Min.")}
-  }catch(e){/* still, keine Fehlermeldung noetig fuer einen Hintergrund-Poll */}
+    if(!dot||!label)return;
+    const raw=d.seconds_ago;
+    if(raw===null||raw===undefined||!Number.isFinite(Number(raw))){dot.className="status-dot";label.textContent="Player war noch nie online"}
+    else{
+      const ago=Math.max(0,Math.round(Number(raw)));
+      if(ago<90){dot.className="status-dot online";label.textContent="Player online · zuletzt gesehen vor "+ago+"s"}
+      else{dot.className="status-dot offline";const m=Math.round(ago/60);label.textContent="Player offline · zuletzt gesehen vor "+(m<1?ago+"s":m+" Min.")}
+    }
+  }catch(e){serverSyncFailed=true;renderServerClock()}
 }
-pollPlayerStatus();setInterval(pollPlayerStatus,15000);
+(function(){
+  const sti=document.getElementById("serverTimeInfo");
+  if(sti)applyServerClock({server_now:sti.dataset.serverNow,server_time:sti.dataset.serverTime,server_timezone:sti.dataset.serverTz});
+})();
+pollPlayerStatus();setInterval(pollPlayerStatus,15000);setInterval(renderServerClock,250);
 
 // Toast
 function t(txt,err){const d=document.createElement("div");d.className="toast"+(err?" err":"");d.textContent=txt;document.body.appendChild(d);setTimeout(()=>d.remove(),2800)}

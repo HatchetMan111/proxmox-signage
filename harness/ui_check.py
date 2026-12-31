@@ -287,6 +287,53 @@ def main() -> int:
                 check(not errs, f"Desktop {width}px: keine JS-Fehler", "; ".join(errs))
                 ctx.close()
 
+            # ── Server-Uhr ──
+            print("\n🕐 Server-Zeit")
+            ctx = browser.new_context(viewport={"width": 1440, "height": 900}, storage_state=state)
+            page = ctx.new_page()
+            errs = attach_error_collectors(page)
+            page.goto(base + "/admin")
+            page.wait_for_load_state("networkidle")
+            page.wait_for_timeout(1200)
+            t1 = page.evaluate(
+                "() => ({srv: document.getElementById('serverTimeValue').textContent,"
+                " diff: document.getElementById('serverTimeDiff').textContent})"
+            )
+            page.wait_for_timeout(2100)
+            t2 = page.evaluate(
+                "() => ({srv: document.getElementById('serverTimeValue').textContent,"
+                " diff: document.getElementById('serverTimeDiff').textContent})"
+            )
+
+            def hms_secs(v: str) -> int:
+                h, m, s = (int(x) for x in v.split(":"))
+                return h * 3600 + m * 60 + s
+
+            delta = (hms_secs(t2["srv"]) - hms_secs(t1["srv"])) % 86400
+            check(1 <= delta <= 3, "Server-Zeit tickt sekundengenau weiter (nicht nur alle 15 s)", f"{t1['srv']} → {t2['srv']}")
+            check("stimmt mit deiner Uhr überein" in t2["diff"], "Server-Zeit meldet Sync mit Browser-Uhr", t2["diff"])
+            check("wird geprüft" not in t1["diff"], "Sync-Anzeige sofort nach Laden gefüllt", t1["diff"])
+            fake = page.evaluate(
+                """async () => {
+                  const orig = window.fetch, out = {};
+                  window.fetch = async () => ({ok: false, status: 401, json: async () => ({})});
+                  await pollPlayerStatus(); out.expired = document.getElementById('playerStatus').innerText;
+                  window.fetch = async () => ({ok: true, status: 200, json: async () => ({
+                    server_time: '12:00:00', server_now: '2026-01-01T12:00:00+01:00',
+                    server_timezone: 'Europe/Berlin', seconds_ago: null})});
+                  await pollPlayerStatus(); out.never = document.getElementById('playerStatus').innerText;
+                  window.fetch = orig;
+                  await pollPlayerStatus();
+                  return out;
+                }"""
+            )
+            check("Sitzung abgelaufen" in fake["expired"] and "NaN" not in fake["expired"],
+                  "Abgelaufene Sitzung wird ohne NaN gemeldet", fake["expired"])
+            check("noch nie online" in fake["never"] and "NaN" not in fake["never"],
+                  "Player-Status ohne seconds_ago zeigt keinen NaN-Text", fake["never"])
+            check(not errs, "Server-Zeit ohne JS-Fehler", "; ".join(errs))
+            ctx.close()
+
             # ── Admin Mobile/Touch ──
             print("\n📱 Admin-UI Mobile (Touch)")
             for width in MOBILE_WIDTHS:
