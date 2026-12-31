@@ -160,7 +160,7 @@ def _server_time_payload(now: datetime | None = None) -> dict:
     return {
         "server_time": aware.strftime("%H:%M:%S"),
         "server_timezone": _server_timezone_label(),
-        "server_now": aware.isoformat(timespec="seconds"),
+        "server_now": aware.isoformat(timespec="milliseconds"),
     }
 
 

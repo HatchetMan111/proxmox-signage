@@ -123,7 +123,7 @@ class StatusTests(Base):
         d = res.get_json()
         self.assertRegex(d["server_time"], r"^\d{2}:\d{2}:\d{2}$")
         self.assertTrue(d["server_timezone"])
-        self.assertRegex(d["server_now"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$")
+        self.assertRegex(d["server_now"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?[+-]\d{2}:\d{2}$")
         self.assertIsNone(d["seconds_ago"])
 
     def test_status_seconds_ago_after_player_poll(self):
