@@ -510,7 +510,8 @@ do_status() {
     header "Status: Container $CT_ID"
     ct_exists "$CT_ID" || die "Container $CT_ID existiert nicht"
     local state
-    state=$(pct status "$CT_ID" 2>/dev/null || echo "unknown")
+    state=$(pct status "$CT_ID" 2>/dev/null | awk '{print $2}' || true)
+    state="${state:-unbekannt}"
     info "Container: $state"
     if [[ "$state" == *"running"* ]]; then
         local ct_ip=""
