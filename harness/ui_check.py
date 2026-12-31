@@ -334,6 +334,57 @@ def main() -> int:
             check(not errs, "Server-Zeit ohne JS-Fehler", "; ".join(errs))
             ctx.close()
 
+            # Andere Browser-Zeitzone: Server-Uhr bleibt Server-Wanduhr, Vorschau nutzt sie
+            ctx_tz = browser.new_context(
+                viewport={"width": 1440, "height": 900}, storage_state=state, timezone_id="Pacific/Honolulu"
+            )
+            page_tz = ctx_tz.new_page()
+            errs_tz = attach_error_collectors(page_tz)
+            page_tz.goto(base + "/admin")
+            page_tz.wait_for_load_state("networkidle")
+            tz_fake = page_tz.evaluate(
+                """async () => {
+                  const orig = window.fetch;
+                  const pad = n => String(n).padStart(2, '0');
+                  // Server-Wanduhr = aktuelle UTC-Zeit + 1 h (wie Berlin im Winter); Browser läuft in Honolulu (UTC-10)
+                  const bw = new Date(Date.now() + 3600 * 1000);
+                  const hh = bw.getUTCHours(), mm = bw.getUTCMinutes();
+                  const srvTime = pad(hh) + ':' + pad(mm) + ':' + pad(bw.getUTCSeconds());
+                  const iso = bw.getUTCFullYear() + '-' + pad(bw.getUTCMonth() + 1) + '-' + pad(bw.getUTCDate())
+                    + 'T' + srvTime + '.000+01:00';
+                  const pyWeekday = (bw.getUTCDay() + 6) % 7;
+                  const fmt = m => pad(Math.floor((m % 1440) / 60)) + ':' + pad((m % 1440) % 60);
+                  const wallMin = hh * 60 + mm;
+                  const openStr = fmt(wallMin - 60 + 1440), closeStr = fmt(wallMin + 60 + 1440);
+                  window.fetch = async () => ({ok: true, status: 200, json: async () => ({
+                    server_time: srvTime, server_now: iso,
+                    server_timezone: 'Europe/Berlin', seconds_ago: 1})});
+                  await pollPlayerStatus();
+                  window.fetch = orig;
+                  document.getElementById('ohEnabled').checked = true;
+                  const row = document.querySelector('.oh-day-row[data-day="' + pyWeekday + '"]');
+                  row.querySelector('.oh-closed').checked = false;
+                  row.querySelector('.oh-open').value = openStr;
+                  row.querySelector('.oh-close').value = closeStr;
+                  updateHoursPreview();
+                  return {
+                    srv: document.getElementById('serverTimeValue').textContent,
+                    srvTime, closeStr,
+                    diff: document.getElementById('serverTimeDiff').textContent,
+                    preview: document.getElementById('ohPreview').textContent};
+                }"""
+            )
+            expected_close = "Geöffnet bis " + tz_fake["closeStr"] + " Uhr"
+            check(abs(hms_secs(tz_fake["srv"]) - hms_secs(tz_fake["srvTime"])) <= 2,
+                  "Server-Uhr zeigt Server-Wanduhr trotz anderer Browser-Zeitzone", tz_fake["srv"])
+            check("weicht" in tz_fake["diff"] and "Europe/Berlin" in tz_fake["diff"]
+                  and "Pacific/Honolulu" in tz_fake["diff"],
+                  "Abweichende Zeitzone wird in der Sync-Anzeige benannt", tz_fake["diff"])
+            check(expected_close in tz_fake["preview"],
+                  "Öffnungszeiten-Vorschau rechnet mit Server-Zeit, nicht Browser-Zeit", tz_fake["preview"])
+            check(not errs_tz, "Server-Zeit (andere Zeitzone) ohne JS-Fehler", "; ".join(errs_tz))
+            ctx_tz.close()
+
             # ── Admin Mobile/Touch ──
             print("\n📱 Admin-UI Mobile (Touch)")
             for width in MOBILE_WIDTHS:

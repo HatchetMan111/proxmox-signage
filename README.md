@@ -205,7 +205,7 @@ pct exec <CT-ID> -- systemctl restart signage
 | `PUT` | `/api/opening-hours` | Öffnungszeiten-Widget konfigurieren (Login) |
 | `GET` / `PUT` | `/api/playlist` | Config abrufen (öffentlich, ohne Passwort-Hash) / aktualisieren (Login) |
 | `GET` | `/api/player/next` | Nächste Medien-Items + Config für den Player |
-| `GET` | `/api/status` | Player-„zuletzt online“ + Server-Zeit (Login) |
+| `GET` | `/api/status` | Player-„zuletzt online“ + Server-Zeit (`server_time`, `server_timezone`, `server_now`; Login) |
 | `GET` | `/manifest.webmanifest`, `/sw.js` | PWA-Manifest und Service Worker |
 
 ---
@@ -336,7 +336,7 @@ Der UI-Check prüft Desktop (1024–1920 px) und Touch/Mobile (320–430 px) auf
 
 ## ✅ Live-Test-Nachweis
 
-**Datum:** 2026-12-31 · **Host:** ProxSmartHome (`10.120.1.11`), PVE 9.1.1 · **Getesteter Stand:** `main` `90e6de3` (App gepinnt auf `b17e8a7`)
+**Datum:** 2026-12-31 · **Host:** ProxSmartHome (`10.120.1.11`), PVE 9.1.1 · **Getesteter Stand:** `main`, App gepinnt auf `694db5f` (Live-Test lief ursprünglich auf `90e6de3`/`b17e8a7` und wurde nach dem Server-Zeit-Fix per veröffentlichtem `--update --id 117 --yes` aktualisiert)
 
 - **Installation über den veröffentlichten One-Liner** (exakt der Befehl aus Quick Start, `--yes --id 117 --memory 512 --rootfs 4`):
   - Storage-Auto-Wahl wählte `local`, weil `local-lvm` die 25-%-Reserve nicht einhält (80 % belegt) – Reserve-Prüfung greift live.
@@ -347,7 +347,8 @@ Der UI-Check prüft Desktop (1024–1920 px) und Touch/Mobile (320–430 px) auf
 - **Status:** veröffentlichter One-Liner `--status --id 117` → **Exit 0**, zeigt Container-Status, URLs und „signage-Service ist aktiv“.
 - **Backup:** veröffentlichter One-Liner `--backup --id 117` → **Exit 0**, Archiv `/root/signage-backups/signage-117-20261231-151523-685520.tar.gz` (Rechte 600, `tar -tzf` gültig, enthält `config.json` + `media/live-test.png`).
 - **UI/PWA live (Playwright, 25/25 Checks grün):** Login mit Installer-Passwort; Desktop 1440×900 ohne Overflow/JS-Fehler; Mobile 320/390 px ohne Overflow, Inputs ≥ 16 px, Modal passt; Bild-Upload und Text-Slide per UI angelegt; Zeitplan-Modal + Escape; Clipboard-Toast; Player zeigt Folie + Uhr; PWA über SSH-Tunnel auf `localhost` (Manifest 200, Icons 192/512, Service Worker aktiv, offline gecachte Player-Shell mit Hinweis statt weißer Seite).
-- **Gates:** `bash -n` + `shellcheck -S warning` sauber; `tests/test_app.py` 24/24; `harness/run.sh` 144/144; `harness/ui_check.py` 62/62.
+- **Server-Zeit live nachgeprüft:** Admin zeigt `🕐 Server-Zeit: HH:MM:SS (Europe/Berlin) · stimmt mit deiner Uhr überein`; die Uhr tickt sekundengenau weiter (Messung: −19 ms Abweichung zur Browser-Uhr), und die Öffnungszeiten-Vorschau rechnet mit der Server-Uhr (Test mit Browser in `Pacific/Honolulu`: Differenz und beide Zeitzonen werden benannt, Vorschau bleibt Server-Zeit).
+- **Gates:** `bash -n` + `shellcheck -S warning` sauber; `tests/test_app.py` 27/27; `harness/run.sh` 144/144; `harness/ui_check.py` 70/70.
 - **Hinweis:** Für den Live-Test wurden temporäre Demo-Zugangsdaten auf CT 117 gesetzt (nicht im Repo). CT 117 bleibt als Demo-Instanz laufen; Entfernen mit dem `--uninstall --id 117 --yes`-Befehl aus [Update / Backup / Status / Deinstall](#-update--backup--status--deinstall).
 
 ---
@@ -363,7 +364,7 @@ Du darfst das Projekt **frei nutzen, verändern, weitergeben und kommerziell ein
 ## 💡 FAQ
 
 **Öffnungszeiten-Widget zeigt "Geschlossen", obwohl ich geöffnet habe?**  
-Meist ein Zeitzonen-Problem: frische Debian-Container laufen standardmäßig auf UTC. Der Installer setzt die Container-Zeitzone automatisch auf die des Proxmox-Hosts (`--timezone host`). Bei einer bestehenden Installation reicht ein `--update`. Die Öffnungszeiten-Karte im Admin zeigt die aktuelle Server-Zeit an – stimmt die nicht mit deiner Uhr überein, ist das der Grund (`pct set <ID> --timezone host`).
+Meist ein Zeitzonen-Problem: frische Debian-Container laufen standardmäßig auf UTC. Der Installer setzt die Container-Zeitzone automatisch auf die des Proxmox-Hosts (`--timezone host`). Bei einer bestehenden Installation reicht ein `--update`. Die Öffnungszeiten-Karte im Admin zeigt die Server-Zeit sekundengenau inklusive Zeitzone an und vergleicht sie mit deiner Browser-Uhr („stimmt mit deiner Uhr überein“ bzw. konkrete Abweichung); die Vorschau darunter rechnet ebenfalls mit der Server-Uhr. Weicht die Server-Zeit ab, prüfe `pct set <ID> --timezone host` oder die Host-Uhrzeit (NTP).
 
 **Brauche ich eine Internetverbindung zum Betreiben?**  
 Nur für die Installation (Paket-Download). Danach läuft alles lokal.
