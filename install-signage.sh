@@ -25,7 +25,7 @@ set -euo pipefail
 
 # ── Quelle (gepinnt statt "latest") ───────────────────────────────────────────
 REPO_BASE="https://raw.githubusercontent.com/HatchetMan111/proxmox-signage"
-REPO_REF="40819dc33ad1a4676ac2a3fcd045a722ae6ff837"
+REPO_REF="b17e8a79f0899712698289d6c5722e1de894c0ce"
 
 # ── Farben & Logging ────────────────────────────────────────────────────────
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
@@ -45,9 +45,9 @@ header(){ echo -e "\n${CYAN}${BOLD}━━━ $* ━━━${NC}"; }
 LOG_FILE="$(mktemp /tmp/signage-install-log.XXXXXX.log)"
 
 # ── Defaults ────────────────────────────────────────────────────────────────
-CT_ID=210
+CT_ID=""                    # leer = automatisch: nächste freie ID (pvesh nextid)
 CT_HOSTNAME="signage"
-CT_STORAGE="local-lvm"
+CT_STORAGE=""               # leer = automatisch (Thin-Pools vor dir-Storages)
 TEMPLATE_STORAGE="local"
 CT_ROOTFS=2
 CT_CORES=1
@@ -60,6 +60,7 @@ CT_PASSWORD=""
 PASSWORD_SET=false
 ROOT_PW_GENERATED=false
 ADMIN_PASSWORD=""
+ADMIN_PASSWORD_SET=false
 CT_TEMPLATE=""
 UNINSTALL=false
 UPDATE=false
@@ -129,46 +130,57 @@ download_file() {
 
 # ── Argumente parsen ────────────────────────────────────────────────────────
 parse_args() {
+    # `bash -c "$(curl …)" --id 220` belegt $0 mit "--id" statt $1 – übernehmen.
+    # (Der README-Einzeiler `bash <(curl …)` übergibt Argumente direkt als $1.)
+    if [[ "${0:-}" == -* ]]; then
+        set -- "$0" "$@"
+    fi
     while [[ $# -gt 0 ]]; do
-        case "$1" in
+        # Copy-Paste-Anführungszeichen um Argumente tolerieren: "--id" → --id
+        local arg="$1"
+        arg="${arg#\"}"; arg="${arg%\"}"; arg="${arg#\'}"; arg="${arg%\'}"
+        case "$arg" in
+            --)          shift ;;   # nackter Trenner: … " -- --update
             --id)        [[ $# -lt 2 ]] && die "--id braucht einen Wert (--help für alle Optionen)"; CT_ID="$2"; shift 2 ;;
-            --id=*)      CT_ID="${1#*=}"; shift ;;
+            --id=*)      CT_ID="${arg#*=}"; shift ;;
             --hostname)  [[ $# -lt 2 ]] && die "--hostname braucht einen Wert"; CT_HOSTNAME="$2"; shift 2 ;;
-            --hostname=*) CT_HOSTNAME="${1#*=}"; shift ;;
+            --hostname=*) CT_HOSTNAME="${arg#*=}"; shift ;;
             --storage)   [[ $# -lt 2 ]] && die "--storage braucht einen Wert"; CT_STORAGE="$2"; shift 2 ;;
-            --storage=*) CT_STORAGE="${1#*=}"; shift ;;
+            --storage=*) CT_STORAGE="${arg#*=}"; shift ;;
             --template-storage) [[ $# -lt 2 ]] && die "--template-storage braucht einen Wert"; TEMPLATE_STORAGE="$2"; shift 2 ;;
-            --template-storage=*) TEMPLATE_STORAGE="${1#*=}"; shift ;;
+            --template-storage=*) TEMPLATE_STORAGE="${arg#*=}"; shift ;;
             --rootfs)    [[ $# -lt 2 ]] && die "--rootfs braucht einen Wert"; CT_ROOTFS="$2"; shift 2 ;;
-            --rootfs=*)  CT_ROOTFS="${1#*=}"; shift ;;
+            --rootfs=*)  CT_ROOTFS="${arg#*=}"; shift ;;
             --cores)     [[ $# -lt 2 ]] && die "--cores braucht einen Wert"; CT_CORES="$2"; shift 2 ;;
-            --cores=*)   CT_CORES="${1#*=}"; shift ;;
+            --cores=*)   CT_CORES="${arg#*=}"; shift ;;
             --memory)    [[ $# -lt 2 ]] && die "--memory braucht einen Wert"; CT_MEMORY="$2"; shift 2 ;;
-            --memory=*)  CT_MEMORY="${1#*=}"; shift ;;
+            --memory=*)  CT_MEMORY="${arg#*=}"; shift ;;
             --swap)      [[ $# -lt 2 ]] && die "--swap braucht einen Wert"; CT_SWAP="$2"; shift 2 ;;
-            --swap=*)    CT_SWAP="${1#*=}"; shift ;;
+            --swap=*)    CT_SWAP="${arg#*=}"; shift ;;
             --bridge)    [[ $# -lt 2 ]] && die "--bridge braucht einen Wert"; CT_BRIDGE="$2"; shift 2 ;;
-            --bridge=*)  CT_BRIDGE="${1#*=}"; shift ;;
+            --bridge=*)  CT_BRIDGE="${arg#*=}"; shift ;;
             --ip)        [[ $# -lt 2 ]] && die '--ip braucht einen Wert (z. B. dhcp oder 192.168.1.100/24)'; CT_IP="$2"; shift 2 ;;
-            --ip=*)      CT_IP="${1#*=}"; shift ;;
+            --ip=*)      CT_IP="${arg#*=}"; shift ;;
             --gateway)   [[ $# -lt 2 ]] && die "--gateway braucht einen Wert"; CT_GATEWAY="$2"; shift 2 ;;
-            --gateway=*) CT_GATEWAY="${1#*=}"; shift ;;
+            --gateway=*) CT_GATEWAY="${arg#*=}"; shift ;;
             --password)  [[ $# -lt 2 ]] && die "--password braucht einen Wert"; CT_PASSWORD="$2"; PASSWORD_SET=true; shift 2 ;;
-            --password=*) CT_PASSWORD="${1#*=}"; PASSWORD_SET=true; shift ;;
+            --password=*) CT_PASSWORD="${arg#*=}"; PASSWORD_SET=true; shift ;;
+            --admin-password)   [[ $# -lt 2 ]] && die "--admin-password braucht einen Wert"; ADMIN_PASSWORD="$2"; ADMIN_PASSWORD_SET=true; shift 2 ;;
+            --admin-password=*) ADMIN_PASSWORD="${arg#*=}"; ADMIN_PASSWORD_SET=true; shift ;;
             --template)  [[ $# -lt 2 ]] && die "--template braucht einen Wert"; CT_TEMPLATE="$2"; shift 2 ;;
-            --template=*) CT_TEMPLATE="${1#*=}"; shift ;;
+            --template=*) CT_TEMPLATE="${arg#*=}"; shift ;;
             --ref)       [[ $# -lt 2 ]] && die "--ref braucht einen Wert"; REPO_REF="$2"; shift 2 ;;
-            --ref=*)     REPO_REF="${1#*=}"; shift ;;
+            --ref=*)     REPO_REF="${arg#*=}"; shift ;;
             --uninstall) UNINSTALL=true; shift ;;
             --update)    UPDATE=true; shift ;;
             --status)    STATUS_CHECK=true; shift ;;
             --backup)    BACKUP=true; shift ;;
             --backup-dir) [[ $# -lt 2 ]] && die "--backup-dir braucht einen Wert"; BACKUP_DIR="$2"; shift 2 ;;
-            --backup-dir=*) BACKUP_DIR="${1#*=}"; shift ;;
+            --backup-dir=*) BACKUP_DIR="${arg#*=}"; shift ;;
             --local)     LOCAL_MODE=true; shift ;;
             --yes|-y)    ASSUME_YES=true; shift ;;
             --help|-h)   usage; exit 0 ;;
-            *)           die "Unbekanntes Argument: $1 (--help für Hilfe)" ;;
+            *)           die "Unbekanntes Argument: $arg (--help für Hilfe)" ;;
         esac
     done
 
@@ -177,6 +189,13 @@ parse_args() {
     $UNINSTALL && modes=$((modes+1)); $UPDATE && modes=$((modes+1))
     $STATUS_CHECK && modes=$((modes+1)); $BACKUP && modes=$((modes+1))
     [[ $modes -le 1 ]] || die "Modi schließen sich aus (--uninstall/--update/--status/--backup) – bitte nur einen angeben"
+
+    # Bei Neuinstallation ist --id optional (nächste freie ID). Verwaltungsmodi
+    # (Update/Status/Backup/Uninstall) brauchen eine konkrete ID; wenn keine
+    # angegeben ist, bleibt es beim bisherigen Default 210.
+    if $UNINSTALL || $UPDATE || $STATUS_CHECK || $BACKUP; then
+        [[ -n "$CT_ID" ]] || CT_ID=210
+    fi
 }
 
 usage() {
@@ -187,9 +206,9 @@ Usage:
   bash <(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/proxmox-signage/main/install-signage.sh) [OPTIONS]
 
 Options:
-  --id NUM             Container-ID 100–999999999 (Default: 210; belegt → nächste freie)
+  --id NUM             Container-ID 100–999999999 (Default: nächste freie ID; belegt → nächste freie)
   --hostname TEXT      Hostname (Default: signage)
-  --storage TEXT       Proxmox Storage für RootFS (Default: local-lvm)
+  --storage TEXT       Proxmox Storage für RootFS (Default: automatisch – Thin-Pools vor dir, mit Reserve)
   --template-storage T Storage mit den OS-Templates (Default: local)
   --template FILE      Template-Datei (Default: debian-12-standard der Host-Architektur)
   --rootfs NUM         RootFS in GB, min. 2 (Default: 2, empfohlen 4–8)
@@ -200,6 +219,7 @@ Options:
   --ip ADDR            "dhcp" oder statische IPv4/CIDR, z. B. 192.168.1.100/24 (Default: dhcp)
   --gateway IP         Pflicht bei statischer --ip (Default-Route des Containers)
   --password TEXT      Root-Passwort (Default: zufälliges Passwort, wird am Ende gezeigt)
+  --admin-password TEXT Admin-Passwort der Web-UI (Default: zufällig erzeugt, wird am Ende gezeigt)
   --ref REF            Gepinnter App-Stand: Commit oder Release-Tag (Default: fester Commit)
   --update             App-Dateien aktualisieren (Container bleibt)
   --backup             Medien + Konfiguration als .tar.gz sichern
@@ -227,10 +247,13 @@ valid_ipv4() {
 }
 
 validate_inputs() {
-    if [[ ! $CT_ID =~ ^[0-9]+$ ]] || (( CT_ID<100 || CT_ID>999999999 )); then
+    if [[ -n "$CT_ID" ]] && { [[ ! $CT_ID =~ ^[0-9]+$ ]] || (( CT_ID<100 || CT_ID>999999999 )); }; then
         die "Ungültige Container-ID: '$CT_ID' (Zahl, 100–999999999)"
     fi
-    [[ $REPO_REF =~ ^[A-Za-z0-9._/-]+$ ]] || die "Ungültige --ref: '$REPO_REF'"
+    # Kein Pfad-Escape über --ref (der Wert landet in der Raw-URL).
+    if [[ ! $REPO_REF =~ ^[A-Za-z0-9._/-]+$ ]] || [[ $REPO_REF == /* ]] || [[ $REPO_REF == *..* ]]; then
+        die "Ungültige --ref: '$REPO_REF' (Commit/Tag, ohne '..' oder führenden '/')"
+    fi
     # Ressourcen-/Netzwerk-Felder sind nur für die Neuinstallation relevant
     if ! $UNINSTALL && ! $UPDATE && ! $STATUS_CHECK && ! $BACKUP; then
         [[ $CT_HOSTNAME =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
@@ -244,7 +267,9 @@ validate_inputs() {
                 die "Ungültiger Wert für --$name: '$val' (Bereich: ${lo}–${hi})"
             fi
         done
-        [[ $CT_STORAGE =~ ^[A-Za-z0-9_.-]+$ ]] || die "Ungültiger Storage-Name: '$CT_STORAGE'"
+        if [[ -n "$CT_STORAGE" ]]; then
+            [[ $CT_STORAGE =~ ^[A-Za-z0-9_.-]+$ ]] || die "Ungültiger Storage-Name: '$CT_STORAGE'"
+        fi
         [[ $TEMPLATE_STORAGE =~ ^[A-Za-z0-9_.-]+$ ]] || die "Ungültiger Template-Storage: '$TEMPLATE_STORAGE'"
         [[ $CT_BRIDGE =~ ^[A-Za-z0-9_.-]+$ ]] || die "Ungültiger Bridge-Name: '$CT_BRIDGE'"
         if [[ -n "$CT_TEMPLATE" ]]; then
@@ -263,6 +288,9 @@ validate_inputs() {
         if $PASSWORD_SET && [[ ${#CT_PASSWORD} -lt 8 ]]; then
             die "--password ist zu kurz (mind. 8 Zeichen). Ohne --password wird ein Zufallspasswort erzeugt."
         fi
+        if $ADMIN_PASSWORD_SET && [[ ${#ADMIN_PASSWORD} -lt 8 ]]; then
+            die "--admin-password ist zu kurz (mind. 8 Zeichen). Ohne --admin-password wird ein Zufallspasswort erzeugt."
+        fi
     fi
 }
 
@@ -270,7 +298,12 @@ validate_inputs() {
 ct_exists()  { pct list 2>/dev/null | awk -v id="$1" '$1==id{f=1} END{exit !f}'; }
 vm_exists()  { qm list 2>/dev/null  | awk -v id="$1" '$1==id{f=1} END{exit !f}'; }
 vmid_taken() { ct_exists "$1" || vm_exists "$1"; }
-ct_running() { pct status "$1" 2>/dev/null | grep -q "running"; }
+ct_running() {
+    # SIGPIPE-sicher (kein `pct status | grep -q` unter pipefail)
+    local state
+    state=$(pct status "$1" 2>/dev/null || true)
+    [[ "$state" == *running* ]]
+}
 
 confirm() {
     local question="$1"
@@ -279,6 +312,80 @@ confirm() {
     local ans
     read -r -p "$question [y/N] " ans
     [[ "$ans" == "y" || "$ans" == "Y" || "$ans" == "yes" ]]
+}
+
+# ── Storage-Wahl: Thin-Pools vor dir-Storages, mit Reserve-Prüfung ──────────
+size_to_mb() {
+    # pvesm-status-Größen: PVE 8/9 liefert KiB als Ganzzahl, andere Formate
+    # mit Einheit (1.50T, 512.00M …) → MB
+    local v="${1:-}" unit n
+    if [[ "$v" =~ ^[0-9]+$ ]]; then
+        echo $(( v / 1024 )); return 0
+    fi
+    unit="${v: -1}"
+    n="${v%[A-Za-z]}"
+    n="${n%%.*}"
+    if [[ ! "$n" =~ ^[0-9]+$ ]]; then echo 0; return 0; fi
+    case "$unit" in
+        K|k) echo $(( n / 1024 )) ;;
+        M|m) echo "$n" ;;
+        G|g) echo $(( n * 1024 )) ;;
+        T|t) echo $(( n * 1024 * 1024 )) ;;
+        *)   echo $(( n / 1048576 )) ;;
+    esac
+}
+
+storage_rank() {
+    case "$1" in
+        lvmthin) echo 0 ;;
+        zfspool) echo 1 ;;
+        btrfs)   echo 2 ;;
+        lvm)     echo 3 ;;
+        cephfs|rbd|nfs|cifs|glusterfs) echo 5 ;;
+        dir)     echo 9 ;;
+        *)       echo 7 ;;
+    esac
+}
+
+pvesm_row() { # NAME → Zeile "Name Type Status Total Used Available %"
+    local out
+    out=$(pvesm status --content rootdir 2>/dev/null || pvesm status 2>/dev/null || true)
+    awk -v s="$1" 'NR>1 && $1==s {print; exit}' <<< "$out"
+}
+
+storage_ok_for_rootfs() { # NAME → 0 = Platz inkl. Reserve (Thin-Pools: 25 % bzw. 5 GB)
+    local name="$1" row type status _total _used avail _pct avail_mb total_mb reserve need_mb
+    row=$(pvesm_row "$name")
+    [[ -n "$row" ]] || return 1
+    read -r name type status _total _used avail _pct <<< "$row"
+    [[ "$status" == "active" ]] || return 1
+    avail_mb=$(size_to_mb "$avail")
+    total_mb=$(size_to_mb "$_total")
+    need_mb=$(( CT_ROOTFS * 1024 ))
+    (( avail_mb >= need_mb )) || return 1
+    case "$type" in
+        lvmthin|zfspool|btrfs)
+            reserve=$(( total_mb * 25 / 100 ))
+            (( reserve < 5120 )) && reserve=5120
+            (( avail_mb - need_mb >= reserve )) || return 1
+            ;;
+    esac
+    return 0
+}
+
+detect_storage() {
+    local best="" best_rank=99 best_avail=-1
+    local name type _status _total _used avail _pct rank mb
+    while read -r name type _status _total _used avail _pct; do
+        [[ -n "${name:-}" && "$name" != "Name" ]] || continue
+        storage_ok_for_rootfs "$name" || continue
+        rank=$(storage_rank "$type")
+        mb=$(size_to_mb "$avail")
+        if (( rank < best_rank )) || { (( rank == best_rank )) && (( mb > best_avail )); }; then
+            best="$name"; best_rank=$rank; best_avail=$mb
+        fi
+    done < <(pvesm status --content rootdir 2>/dev/null || pvesm status 2>/dev/null || true)
+    echo "$best"
 }
 
 # ── Voraussetzungen prüfen ──────────────────────────────────────────────────
@@ -298,11 +405,25 @@ check_prerequisites() {
             *) die "Nicht unterstützte Host-Architektur: $(uname -m)" ;;
         esac
 
-        if command -v pvesh &>/dev/null; then
-            pvesh get /storage --output-format json 2>/dev/null \
-                | grep -q "\"storage\"[[:space:]]*:[[:space:]]*\"${CT_STORAGE}\"" \
-                || die "Storage '$CT_STORAGE' nicht gefunden. Vorhandene Pools: pvesh get /storage"
+        command -v pvesm &>/dev/null || die "pvesm nicht gefunden – ist Proxmox VE korrekt installiert?"
+        if [[ -z "$CT_STORAGE" ]]; then
+            CT_STORAGE=$(detect_storage)
+            [[ -n "$CT_STORAGE" ]] \
+                || die "Kein Storage mit genug freiem Platz für ${CT_ROOTFS} GB gefunden.\n  Übersicht: pvesm status --content rootdir\n  Anderen Storage wählen: --storage NAME  (oder --rootfs verkleinern)"
+            info "Storage automatisch gewählt: $CT_STORAGE"
+        else
+            [[ -n "$(pvesm_row "$CT_STORAGE")" ]] \
+                || die "Storage '$CT_STORAGE' nicht gefunden oder nicht für Container (rootdir) geeignet.\n  Übersicht: pvesm status --content rootdir"
+            if ! storage_ok_for_rootfs "$CT_STORAGE"; then
+                local row avail_mb
+                row=$(pvesm_row "$CT_STORAGE")
+                avail_mb=$(size_to_mb "$(awk '{print $6}' <<< "$row")")
+                die "Storage '$CT_STORAGE' hat nicht genug Platz/Reserve für ${CT_ROOTFS} GB (frei: ${avail_mb} MB; Thin-Pools brauchen zusätzlich 25 % bzw. 5 GB Reserve).\n  Anderen Storage wählen: --storage NAME  – oder --rootfs verkleinern."
+            fi
+            info "Storage: $CT_STORAGE"
         fi
+        ok "Storage: $CT_STORAGE (RootFS ${CT_ROOTFS} GB)"
+
         if command -v ip &>/dev/null; then
             ip link show "$CT_BRIDGE" &>/dev/null \
                 || die "Netzwerk-Bridge '$CT_BRIDGE' existiert auf diesem Host nicht (ip link prüfen oder --bridge angeben)"
@@ -327,6 +448,15 @@ check_prerequisites() {
         fi
         ok "Template: $CT_TEMPLATE"
 
+        # CT-ID: ohne --id die nächste freie ID von Proxmox erfragen
+        if [[ -z "$CT_ID" ]]; then
+            if command -v pvesh &>/dev/null; then
+                CT_ID=$(pvesh get /cluster/nextid 2>/dev/null | tr -d '[:space:]' || true)
+            fi
+            if [[ ! "$CT_ID" =~ ^[0-9]+$ ]] || (( CT_ID<100 )); then
+                CT_ID=210
+            fi
+        fi
         local orig_id="$CT_ID"
         while vmid_taken "$CT_ID"; do
             CT_ID=$((CT_ID + 1))
@@ -347,7 +477,8 @@ Geplante Installation:
   Storage:    $CT_STORAGE (RootFS ${CT_ROOTFS} GB), Template: $CT_TEMPLATE
   Ressourcen: ${CT_CORES} Core(s), ${CT_MEMORY} MB RAM, Swap ${CT_SWAP} MB
   Netzwerk:   Bridge $CT_BRIDGE, IP $CT_IP${CT_GATEWAY:+ , Gateway $CT_GATEWAY}
-  Passwort:   ${PASSWORD_SET:+wie angegeben}${PASSWORD_SET:-wird zufällig erzeugt und am Ende angezeigt}
+  Root-PW:    ${PASSWORD_SET:+wie angegeben}${PASSWORD_SET:-wird zufällig erzeugt und am Ende angezeigt}
+  Admin-PW:   ${ADMIN_PASSWORD_SET:+wie angegeben}${ADMIN_PASSWORD_SET:-wird zufällig erzeugt und am Ende angezeigt}
 EOF
     confirm "Jetzt installieren?" || die "Abgebrochen"
 }
@@ -382,6 +513,9 @@ do_status() {
     state=$(pct status "$CT_ID" 2>/dev/null || echo "unknown")
     info "Container: $state"
     if [[ "$state" == *"running"* ]]; then
+        local ct_ip=""
+        ct_ip=$(pct exec "$CT_ID" -- hostname -I 2>/dev/null | awk '{print $1}' || true)
+        [[ -n "$ct_ip" ]] && info "URLs:       http://${ct_ip}:8080/admin · http://${ct_ip}:8080/player"
         pct exec "$CT_ID" -- systemctl status signage --no-pager 2>/dev/null || true
         if pct exec "$CT_ID" -- systemctl is-active --quiet signage; then
             ok "signage-Service ist aktiv"
@@ -398,7 +532,9 @@ do_status() {
 download_app() {
     header "Lade App-Dateien"
     local files=(
-        "app.py" "requirements.txt" "static/style.css"
+        "app.py" "requirements.txt"
+        "static/style.css" "static/manifest.webmanifest" "static/sw.js"
+        "static/icon-192.png" "static/icon-512.png" "static/icon-maskable-512.png" "static/apple-touch-icon.png"
         "templates/admin.html" "templates/login.html" "templates/player.html"
     )
 
@@ -445,7 +581,7 @@ ensure_running() {
 wait_network() {
     info "Warte auf Netzwerk im Container (Default-Route + DNS)..."
     local i
-    for i in $(seq 1 45); do
+    for i in $(seq 1 90); do
         if pct exec "$CT_ID" -- sh -c 'ip route | grep -q "^default " && getent hosts deb.debian.org >/dev/null 2>&1' 2>/dev/null; then
             ok "Netzwerk bereit"
             return 0
@@ -457,13 +593,13 @@ wait_network() {
     dbg="$(pct exec "$CT_ID" -- sh -c 'ip -br addr; echo ---; ip route' 2>&1 || true)"
     local gw_hint=""
     [[ -n "$CT_GATEWAY" ]] && gw_hint=", Gateway '$CT_GATEWAY'"
-    die "Kein nutzbares Netzwerk im Container nach 45s.\n$dbg\nPrüfe: Bridge '$CT_BRIDGE', IP '$CT_IP'${gw_hint}, und ob der Host Internet/DNS hat."
+    die "Kein nutzbares Netzwerk im Container nach 90s.\n$dbg\nPrüfe: Bridge '$CT_BRIDGE', IP '$CT_IP'${gw_hint}, und ob der Host Internet/DNS hat."
 }
 
 wait_service() {
     # Poll statt sleep 2: erst is-active, dann echter HTTP-Check durch den Service selbst.
     local i
-    for i in $(seq 1 30); do
+    for i in $(seq 1 60); do
         if pct exec "$CT_ID" -- systemctl is-active --quiet signage 2>/dev/null \
            && pct exec "$CT_ID" -- curl -fsS http://127.0.0.1:8080/admin/login >/dev/null 2>&1; then
             ok "Signage-Service läuft und antwortet auf Port 8080"
@@ -474,6 +610,21 @@ wait_service() {
     local logs
     logs="$(pct exec "$CT_ID" -- journalctl -u signage -n 40 --no-pager 2>&1 | tail -40 || true)"
     err "Signage-Service startet nicht (oder antwortet nicht auf :8080).\nLetzte Journal-Zeilen:\n$logs\nManuell: pct enter $CT_ID && journalctl -u signage"
+    return 1
+}
+
+ct_apt() {
+    # apt mit Lock-Retry: apt-daily/unattended-upgrades kann kurz blockieren.
+    local i
+    for i in 1 2 3 4 5; do
+        if pct exec "$CT_ID" -- env DEBIAN_FRONTEND=noninteractive apt-get "$@"; then
+            return 0
+        fi
+        if (( i < 5 )); then
+            info "  apt ist belegt (Lock?) – neuer Versuch in 10 s (${i}/5)"
+            sleep 10
+        fi
+    done
     return 1
 }
 
@@ -538,7 +689,11 @@ write_systemd_service() {
     fi
 
     local use_waitress="false"
-    pct exec "$CT_ID" -- command -v waitress-serve &>/dev/null && use_waitress="true"
+    # `command` ist ein Shell-Builtin – `pct exec -- command -v …` schlägt auf
+    # echter PVE fehl (lxc-attach führt Programme ohne Shell aus). Darum sh -c.
+    if pct exec "$CT_ID" -- sh -c 'command -v waitress-serve >/dev/null 2>&1'; then
+        use_waitress="true"
+    fi
 
     make_tmpdir
     local svc_tmp="$TMPCREATED"
@@ -556,7 +711,8 @@ EOF
     cat > "$svc_tmp/signage.service" <<SVCEOF
 [Unit]
 Description=Digital Signage Server
-After=network.target
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=simple
@@ -568,8 +724,8 @@ Restart=always
 RestartSec=5
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/opt/signage
 PrivateTmp=true
+ReadWritePaths=/opt/signage
 
 [Install]
 WantedBy=multi-user.target
@@ -665,8 +821,8 @@ do_backup() {
     archive="${BACKUP_DIR}/signage-${CT_ID}-${ts}-$$.tar.gz"
     [[ ! -e "$archive" ]] || die "Backup-Datei existiert bereits: $archive"
 
-    local tmpfile
-    tmpfile="$(pct exec "$CT_ID" -- mktemp /tmp/signage-backup.XXXXXX.tar.gz 2>/dev/null | tr -d '\r\n')"
+    local tmpfile=""
+    tmpfile="$(pct exec "$CT_ID" -- mktemp /tmp/signage-backup.XXXXXX.tar.gz 2>/dev/null | tr -d '\r\n' || true)"
     [[ "$tmpfile" == /tmp/signage-backup.*.tar.gz ]] \
         || die "Konnte Temp-Datei im Container nicht anlegen"
 
@@ -734,6 +890,16 @@ create_container() {
             --start 0 \
             --timezone host
     ok "Container $CT_ID erstellt (Zeitzone: identisch zum Proxmox-Host)"
+
+    # Autostart nach dem Boot verifizieren (nicht nur beim create annehmen)
+    local onboot
+    onboot=$(pct config "$CT_ID" 2>/dev/null | awk -F': ' '$1=="onboot"{print $2}' || true)
+    if [[ "$onboot" != "1" ]]; then
+        must "Autostart aktivieren (onboot)" pct set "$CT_ID" --onboot 1
+        onboot=$(pct config "$CT_ID" 2>/dev/null | awk -F': ' '$1=="onboot"{print $2}' || true)
+    fi
+    [[ "$onboot" == "1" ]] || die "Autostart (onboot) ließ sich nicht setzen – pct config $CT_ID prüfen"
+    ok "Autostart aktiv (onboot=1)"
 }
 
 # ── Container einrichten ────────────────────────────────────────────────────
@@ -743,10 +909,11 @@ setup_container() {
     wait_network
 
     info "Installiere Python + pip (Flask & Co. kommen aus requirements.txt)..."
-    must "apt-get update" \
-        pct exec "$CT_ID" -- env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    must "apt-get update" ct_apt update -qq
     must "Basispakete installieren (kann 1–3 Minuten dauern)" \
-        pct exec "$CT_ID" -- env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pip curl wget
+        ct_apt install -y -qq python3 python3-pip curl wget
+    pct exec "$CT_ID" -- sh -c 'command -v python3 >/dev/null 2>&1 && command -v pip3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1' \
+        || die "python3/pip3/curl fehlen nach der apt-Installation (Log: $LOG_FILE)"
 
     push_app_files
     ensure_app_user
@@ -772,7 +939,9 @@ CFGEOF
 
     info "Richte systemd-Service ein..."
     write_systemd_service
-    must "signage-Service starten" pct exec "$CT_ID" -- systemctl start signage
+    if ! run_logged "signage-Service starten" pct exec "$CT_ID" -- systemctl start signage; then
+        warn "signage-Service ließ sich nicht starten – prüfe gleich das Journal (wait_service) ..."
+    fi
     wait_service || die "Installation unvollständig: Service läuft nicht (siehe Journal oben). Container $CT_ID bleibt bestehen – Fehler beheben und mit --update --id $CT_ID erneut versuchen."
 }
 
@@ -798,12 +967,11 @@ update_container() {
     # Reparaturpfad: Wurde die Erstinstallation vor den Basis-Paketen
     # abgebrochen, fehlen python3/pip3 – ohne sie schlägt der Update
     # erst spät und kryptisch fehl. Gegebenenfalls nachinstallieren.
-    if ! pct exec "$CT_ID" -- sh -c 'command -v python3 >/dev/null 2>&1 && command -v pip3 >/dev/null 2>&1'; then
-        info "Basis-Pakete fehlen im Container – installiere python3/python3-pip nach…"
-        must "apt-get update (Reparatur)" \
-            pct exec "$CT_ID" -- env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    if ! pct exec "$CT_ID" -- sh -c 'command -v python3 >/dev/null 2>&1 && command -v pip3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1'; then
+        info "Basis-Pakete fehlen im Container – installiere python3/python3-pip/curl nach…"
+        must "apt-get update (Reparatur)" ct_apt update -qq
         must "Basispakete installieren (Reparatur)" \
-            pct exec "$CT_ID" -- env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-pip
+            ct_apt install -y -qq python3 python3-pip curl
     fi
 
     # Neue Abhängigkeiten installieren, BEVOR die neue App scharf geschaltet wird.
