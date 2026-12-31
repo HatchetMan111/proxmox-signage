@@ -690,8 +690,11 @@ write_systemd_service() {
 
     local use_waitress="false"
     # `command` ist ein Shell-Builtin – `pct exec -- command -v …` schlägt auf
-    # echter PVE fehl (lxc-attach führt Programme ohne Shell aus). Darum sh -c.
-    if pct exec "$CT_ID" -- sh -c 'command -v waitress-serve >/dev/null 2>&1'; then
+    # echter PVE fehl (lxc-attach führt Programme ohne Shell aus). Außerdem
+    # fehlt im pct-exec-PATH oft /usr/local/bin (pip installiert waitress
+    # dorthin) – darum explizit prüfen.
+    if pct exec "$CT_ID" -- test -x /usr/local/bin/waitress-serve \
+       || pct exec "$CT_ID" -- sh -c 'PATH="$PATH:/usr/local/bin" command -v waitress-serve >/dev/null 2>&1'; then
         use_waitress="true"
     fi
 
@@ -718,6 +721,7 @@ After=network-online.target
 Type=simple
 User=signage
 WorkingDirectory=/opt/signage
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EnvironmentFile=/etc/signage/signage.env
 ExecStart=${exec_line}
 Restart=always
