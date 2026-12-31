@@ -146,6 +146,13 @@ def _server_timezone_label() -> str:
             return lines[0].strip()
     except OSError:
         pass
+    try:
+        target = os.path.realpath("/etc/localtime")
+        marker = "/zoneinfo/"
+        if marker in target:
+            return target.split(marker, 1)[1]
+    except OSError:
+        pass
     now = datetime.now().astimezone()
     return now.tzname() or now.strftime("UTC%z")
 
