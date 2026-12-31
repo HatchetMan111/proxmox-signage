@@ -336,7 +336,19 @@ Der UI-Check prüft Desktop (1024–1920 px) und Touch/Mobile (320–430 px) auf
 
 ## ✅ Live-Test-Nachweis
 
-*(wird nach dem Test auf dem Proxmox-Host ergänzt – Datum, Host, CT-ID, IP, Exit-Codes, Reboot-/Update-/UI-/PWA-Ergebnis)*
+**Datum:** 2026-12-31 · **Host:** ProxSmartHome (`10.120.1.11`), PVE 9.1.1 · **Getesteter Stand:** `main` `90e6de3` (App gepinnt auf `b17e8a7`)
+
+- **Installation über den veröffentlichten One-Liner** (exakt der Befehl aus Quick Start, `--yes --id 117 --memory 512 --rootfs 4`):
+  - Storage-Auto-Wahl wählte `local`, weil `local-lvm` die 25-%-Reserve nicht einhält (80 % belegt) – Reserve-Prüfung greift live.
+  - Template `debian-12-standard_12.12-1_amd64.tar.zst`, CT **117** (`signage`), IP **10.120.1.104**, Port **8080**, `unprivileged: 1`, `onboot: 1`, `timezone: host`, `rootfs: local:117/vm-117-disk-0.raw,size=4G`, 1 vCPU / 512 MB.
+  - Der erste SSH-Client-Lauf wurde nach 280 s clientseitig abgebrochen (Host war mit apt/pip beschäftigt); der idempotente Abschluss über denselben veröffentlichten One-Liner mit `--update --id 117 --yes` lief mit **Exit 0** durch (Service `signage` active, Waitress `/usr/local/bin/waitress-serve`, HTTP 200 auf `/admin/login`).
+- **Reboot-Test:** `pct reboot 117` → Container nach wenigen Sekunden wieder `running`, `signage` active, `http://10.120.1.104:8080/admin/login` HTTP 200, IP unverändert, Container-Uptime 0 min (echter Reboot), `onboot: 1`.
+- **Update-Test:** veröffentlichter One-Liner `--update --id 117 --yes` → **Exit 0**; `sha256` von `config.json`, `signage.env` (SIGNAGE_SECRET) und die Medienliste vorher/nachher **identisch**; Service active, HTTP 200.
+- **Status:** veröffentlichter One-Liner `--status --id 117` → **Exit 0**, zeigt Container-Status, URLs und „signage-Service ist aktiv“.
+- **Backup:** veröffentlichter One-Liner `--backup --id 117` → **Exit 0**, Archiv `/root/signage-backups/signage-117-20261231-151523-685520.tar.gz` (Rechte 600, `tar -tzf` gültig, enthält `config.json` + `media/live-test.png`).
+- **UI/PWA live (Playwright, 25/25 Checks grün):** Login mit Installer-Passwort; Desktop 1440×900 ohne Overflow/JS-Fehler; Mobile 320/390 px ohne Overflow, Inputs ≥ 16 px, Modal passt; Bild-Upload und Text-Slide per UI angelegt; Zeitplan-Modal + Escape; Clipboard-Toast; Player zeigt Folie + Uhr; PWA über SSH-Tunnel auf `localhost` (Manifest 200, Icons 192/512, Service Worker aktiv, offline gecachte Player-Shell mit Hinweis statt weißer Seite).
+- **Gates:** `bash -n` + `shellcheck -S warning` sauber; `tests/test_app.py` 24/24; `harness/run.sh` 144/144; `harness/ui_check.py` 62/62.
+- **Hinweis:** Für den Live-Test wurden temporäre Demo-Zugangsdaten auf CT 117 gesetzt (nicht im Repo). CT 117 bleibt als Demo-Instanz laufen; Entfernen mit dem `--uninstall --id 117 --yes`-Befehl aus [Update / Backup / Status / Deinstall](#-update--backup--status--deinstall).
 
 ---
 
