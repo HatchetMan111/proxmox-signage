@@ -25,7 +25,7 @@ set -euo pipefail
 
 # ── Quelle (gepinnt statt "latest") ───────────────────────────────────────────
 REPO_BASE="https://raw.githubusercontent.com/HatchetMan111/proxmox-signage"
-REPO_REF="b17e8a79f0899712698289d6c5722e1de894c0ce"
+REPO_REF="199efa39c84bb227e50c3dc14da20b585ec7818e"
 
 # ── Farben & Logging ────────────────────────────────────────────────────────
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
