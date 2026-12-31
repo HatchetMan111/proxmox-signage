@@ -2,8 +2,16 @@
 <html lang="de">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Signage">
 <title>Digital Signage</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" href="/static/icon-192.png">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
 <style>
 /* ── Reset ── */
 *,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
@@ -14,7 +22,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#000;
 #player.layout-fullscreen{display:flex}
 #player.layout-main_ticker{flex-direction:column}
 #player.layout-main_sidebar,#player.layout-split_2up{flex-direction:row}
-.zone{position:relative;overflow:hidden;display:flex;align-items:center;justify-content:center;flex:1}
+.zone{position:relative;overflow:hidden;display:flex;align-items:center;justify-content:center;flex:1;min-width:0;min-height:0}
 #player.layout-main_ticker .zone-main{flex:0 0 74%}
 #player.layout-main_ticker .zone-secondary{flex:0 0 26%;border-top:1px solid rgba(255,255,255,.12)}
 #player.layout-main_sidebar .zone-main{flex:0 0 70%}
@@ -61,17 +69,35 @@ html,body{width:100%;height:100%;overflow:hidden;background:#000;
 #hoursBanner{position:fixed;bottom:1.6rem;left:50%;transform:translateX(-50%);
   padding:.55rem 1.4rem;border-radius:999px;font-size:1rem;font-weight:700;
   z-index:12;box-shadow:0 4px 18px rgba(0,0,0,.35);transition:opacity .5s;
-  white-space:nowrap;pointer-events:none}
+  white-space:nowrap;pointer-events:none;max-width:calc(100vw - 2rem);text-align:center}
 #hoursBanner.hidden{display:none}
+/* ── Verbindungs-Status (online-only: klare Meldung statt schwarzem Bild) ── */
+#netStatus{position:fixed;top:1rem;left:50%;transform:translateX(-50%);
+  padding:.5rem 1.1rem;border-radius:999px;background:rgba(220,38,38,.94);color:#fff;
+  font-size:.9rem;font-weight:600;z-index:20;box-shadow:0 4px 16px rgba(0,0,0,.35);
+  max-width:calc(100vw - 2rem);text-align:center}
+#netStatus.hidden{display:none}
 /* ── Leerer Zustand ── */
 .no-media{color:#555;font-size:1.3rem;font-weight:300;padding:1rem;text-align:center}
+/* ── Kleine Bildschirme (Tablet hochkant/Handy) ── */
+@media(max-width:640px){
+  #clock{bottom:.8rem;right:.8rem;font-size:.85rem}
+  #filename{display:none}
+  #hoursBanner{bottom:3.4rem;font-size:.8rem;padding:.4rem .9rem;white-space:normal}
+  .no-media{font-size:1.05rem}
+}
+@media (prefers-reduced-motion:reduce){
+  .slide img.kenburns{animation:none}
+  .zone.slide .slide,.zone.fade .slide{transition:none}
+}
 </style>
 </head>
 <body>
-<div id="player" class="layout-fullscreen"></div>
+<div id="player" class="layout-fullscreen" aria-live="off"></div>
 <div id="clock"></div>
 <div id="filename" class="hidden"></div>
 <div id="hoursBanner" class="hidden"></div>
+<div id="netStatus" class="hidden" role="status"></div>
 
 <script>
 (function(){
@@ -81,6 +107,7 @@ const player=document.getElementById('player');
 const clockEl=document.getElementById('clock');
 const fnEl=document.getElementById('filename');
 const hoursBannerEl=document.getElementById('hoursBanner');
+const netEl=document.getElementById('netStatus');
 let showClock=true,showFilename=false;
 
 function updateClock(){clockEl.innerHTML=new Date().toLocaleDateString('de-DE',{weekday:'long',day:'numeric',month:'long'})+'<br>'+new Date().toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})}
@@ -92,27 +119,34 @@ updateClock();setInterval(updateClock,10000);
 // starten eine zweite, komplett unabhängige Instanz ("secondary") mit eigenem
 // Timer, eigenem Fortschritt, eigener Playlist.
 function createZone(el,key){
-  let items=[],currentIndex=0,displayDuration=8,transitionMode='fade',isTransitioning=false,timer=null,kenBurns=false;
+  let items=[],currentIndex=0,displayDuration=8,transitionMode='fade',isTransitioning=false,timer=null,kenBurns=false,rendered=false;
 
   function sizeTextCard(slideEl){
-    const card=slideEl.querySelector('.text-card');if(!card)return;
+    const card=slideEl&&slideEl.querySelector('.text-card');if(!card)return;
     const w=el.clientWidth||1,h=el.clientHeight||1;
     const fs=Math.max(14,Math.min(h*0.18,w*0.09));
     const tx=card.querySelector('.tc-text');if(tx)tx.style.fontSize=fs+'px';
     const ic=card.querySelector('.tc-icon');if(ic)ic.style.fontSize=(fs*1.5)+'px';
   }
 
+  // Vollständige Signatur eines Items: Änderungen an Text, Farbe, URL oder
+  // Icon müssen einen Neuaufbau auslösen (vorher wurde nur filename+type
+  // verglichen – editierte Text-Slides blieben im Player ewig alt).
+  function itemSignature(it){
+    return [it.filename,it.type,it.url||'',it.text||'',it.bg_color||'',it.text_color||'',it.icon||'',it.zone||''].join('\u0001');
+  }
+
   function setState(newItems,duration,transition,kb){
     displayDuration=duration;transitionMode=transition;kenBurns=kb;
     el.className='zone zone-'+key+' '+transitionMode;
-    // Läuft bereits dieselbe Playlist (gleiche Dateien, gleiche Reihenfolge)? Dann
-    // nicht neu aufbauen -- sonst würde jeder periodische Refresh (alle 5 Min.) die
-    // laufende Wiedergabe/ein laufendes Video abrupt unterbrechen und auf Slide 1
-    // zurückspringen.
-    const unchanged=items.length===newItems.length&&items.every((it,i)=>it.filename===newItems[i].filename&&it.type===newItems[i].type);
-    if(unchanged&&items.length)return;
+    // Läuft bereits dieselbe Playlist? Dann nicht neu aufbauen -- sonst würde
+    // jeder periodische Refresh die laufende Wiedergabe/ein laufendes Video
+    // abrupt unterbrechen und auf Slide 1 zurückspringen.
+    const same=rendered&&items.length===newItems.length&&items.every((it,i)=>itemSignature(it)===itemSignature(newItems[i]));
+    if(same)return;
     clearTimeout(timer);
     items=newItems;
+    rendered=true;
     el.querySelectorAll('.slide,.no-media').forEach(n=>n.remove());
     if(!items.length){const e=document.createElement('div');e.className='no-media';e.textContent='📺 Keine Medien';el.appendChild(e);return}
     currentIndex=0;isTransitioning=false;
@@ -133,6 +167,9 @@ function createZone(el,key){
   function showSlide(idx){if(isTransitioning)return;
     const old=el.querySelector('.slide[data-idx="'+currentIndex+'"]');
     if(old&&old.classList.contains('active')){
+      // Video der alten Folie anhalten: sonst läuft es unsichtbar weiter und
+      // sein 'ended'-Event springt später unerwartet weiter.
+      old.querySelectorAll('video').forEach(v=>{try{v.pause()}catch(_){}});
       if(transitionMode==='slide'){isTransitioning=true;old.classList.add('exit-left');
         setTimeout(()=>{old.classList.remove('active','exit-left');isTransitioning=false},700)}
       else old.classList.remove('active')}
@@ -151,19 +188,24 @@ function createZone(el,key){
     const nxt=(idx+1)%items.length;
     if(items[nxt]&&items[nxt].type==='image'){const img=new Image();img.src=items[nxt].url}
     const video=slide.querySelector('video');
-    if(video){video.currentTime=0;const p=video.play();p&&p.catch&&p.catch(()=>setTimeout(goNext,2000));return}
+    if(video){try{video.currentTime=0}catch(_){}const p=video.play();p&&p.catch&&p.catch(()=>setTimeout(goNext,2000));return}
     scheduleNext()}
 
   function scheduleNext(){clearTimeout(timer);timer=setTimeout(goNext,displayDuration*1000)}
   function goNext(){if(items.length)showSlide((currentIndex+1)%items.length)}
 
-  return{setState,next:()=>{clearTimeout(timer);goNext()}}}
+  function resize(){const s=el.querySelector('.slide.active');sizeTextCard(s)}
+  function dispose(){clearTimeout(timer);rendered=false}
+
+  return{setState,resize,dispose,next:()=>{clearTimeout(timer);goNext()}}}
 
 // ── Orchestrierung: legt je nach Layout 1 oder 2 Zonen-Elemente an ──
 let zoneMain=null,zoneSecondary=null,currentLayout=null;
 
 function ensureZones(layout){
   if(layout===currentLayout)return;
+  if(zoneMain)zoneMain.dispose();
+  if(zoneSecondary)zoneSecondary.dispose();
   currentLayout=layout;
   player.className='layout-'+layout;
   player.innerHTML='';
@@ -174,38 +216,64 @@ function ensureZones(layout){
     zoneSecondary=createZone(secEl,'secondary')}
 }
 
-async function loadPlaylist(){try{
-  const r=await fetch('/api/player/next');const d=await r.json();
-  const layout=(['fullscreen','main_ticker','main_sidebar','split_2up'].includes(d.layout))?d.layout:'fullscreen';
-  ensureZones(layout);
-  showClock=d.show_clock!==false;showFilename=d.show_filename||false;
-  clockEl.classList.toggle('hidden',!showClock);
-  const bgColor=d.background_color||'#000000',bgImage=d.background_image||'';
-  player.style.background=bgImage?'url(/media/'+encodeURIComponent(bgImage)+') center/cover no-repeat':bgColor;
-  const secEl=player.querySelector('.zone-secondary');
-  if(secEl)secEl.style.background=d.secondary_background_color||'#000000';
+window.addEventListener('resize',()=>{zoneMain&&zoneMain.resize();zoneSecondary&&zoneSecondary.resize()});
 
-  const ohb=d.opening_hours_banner;
-  if(ohb){
-    hoursBannerEl.textContent=(ohb.icon?ohb.icon+' ':'')+ohb.text;
-    hoursBannerEl.style.background=ohb.bg_color||'#0f766e';
-    hoursBannerEl.style.color=ohb.text_color||'#ffffff';
-    hoursBannerEl.classList.remove('hidden');
-  }else{
-    hoursBannerEl.classList.add('hidden');
-  }
+function setOnline(online){
+  if(online){netEl.classList.add('hidden')}
+  else{netEl.textContent='📡 Verbindung zum Server verloren – erneuter Versuch läuft …';netEl.classList.remove('hidden')}
+}
 
-  const byZone={main:[],secondary:[]};
-  (d.items||[]).forEach(it=>{byZone[it.zone==='secondary'?'secondary':'main'].push(it)});
-  const duration=d.display_duration||8,transition=d.transition||'fade',kb=d.ken_burns||false;
-  zoneMain.setState(byZone.main,duration,transition,kb);
-  if(zoneSecondary)zoneSecondary.setState(byZone.secondary,duration,transition,kb);
-}catch(e){console.error(e);setTimeout(loadPlaylist,3000)}}
+let loading=false,retryTimer=null;
+async function loadPlaylist(){
+  if(loading)return;
+  loading=true;
+  try{
+    const r=await fetch('/api/player/next',{cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const d=await r.json();
+    if(retryTimer){clearTimeout(retryTimer);retryTimer=null}
+    setOnline(true);
+
+    const layout=(['fullscreen','main_ticker','main_sidebar','split_2up'].includes(d.layout))?d.layout:'fullscreen';
+    ensureZones(layout);
+    showClock=d.show_clock!==false;showFilename=d.show_filename||false;
+    clockEl.classList.toggle('hidden',!showClock);
+    const bgColor=d.background_color||'#000000',bgImage=d.background_image||'';
+    player.style.background=bgImage?'url(/media/'+encodeURIComponent(bgImage)+') center/cover no-repeat':bgColor;
+    const secEl=player.querySelector('.zone-secondary');
+    if(secEl)secEl.style.background=d.secondary_background_color||'#000000';
+
+    const ohb=d.opening_hours_banner;
+    if(ohb){
+      hoursBannerEl.textContent=(ohb.icon?ohb.icon+' ':'')+ohb.text;
+      hoursBannerEl.style.background=ohb.bg_color||'#0f766e';
+      hoursBannerEl.style.color=ohb.text_color||'#ffffff';
+      hoursBannerEl.classList.remove('hidden');
+    }else{
+      hoursBannerEl.classList.add('hidden');
+    }
+
+    const byZone={main:[],secondary:[]};
+    (d.items||[]).forEach(it=>{byZone[it.zone==='secondary'?'secondary':'main'].push(it)});
+    const duration=d.display_duration||8,transition=d.transition||'fade',kb=d.ken_burns||false;
+    zoneMain.setState(byZone.main,duration,transition,kb);
+    if(zoneSecondary)zoneSecondary.setState(byZone.secondary,duration,transition,kb);
+  }catch(e){
+    console.error(e);setOnline(false);
+    if(!retryTimer)retryTimer=setTimeout(()=>{retryTimer=null;loadPlaylist()},3000);
+  }finally{loading=false}
+}
 
 loadPlaylist();
 setInterval(loadPlaylist,30*1000);
 
 document.addEventListener('keydown',e=>{if(e.key==='ArrowRight'||e.key===' '){e.preventDefault();zoneMain&&zoneMain.next()}});
+
+// PWA-Bausteine nur im Secure Context (HTTPS oder localhost) registrieren –
+// http://<CT-IP> im LAN ist keiner, dort läuft der Player trotzdem normal.
+if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='localhost'||location.hostname==='127.0.0.1')){
+  window.addEventListener('load',()=>{navigator.serviceWorker.register('/sw.js').catch(()=>{})});
+}
 
 })();
 </script>
