@@ -116,7 +116,7 @@ def set_security_headers(response):
     response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
-    if request.path.startswith("/api/"):
+    if request.path.startswith("/api/") or request.path in ("/admin", "/admin/login"):
         response.headers["Cache-Control"] = "no-store"
     return response
 

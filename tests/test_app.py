@@ -143,6 +143,8 @@ class StatusTests(Base):
         self.assertIn("data-server-now=", html)
         self.assertIn("data-server-tz=", html)
         self.assertNotIn('id="serverTimeValue">–<', html)
+        self.assertEqual(self.client.get("/admin").headers.get("Cache-Control"), "no-store")
+        self.assertEqual(self.client.get("/admin/login").headers.get("Cache-Control"), "no-store")
 
 
 class PlayerApiTests(Base):
