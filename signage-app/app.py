@@ -411,13 +411,17 @@ def is_item_active(key: str, config: dict, now: datetime | None = None) -> bool:
         except ValueError:
             pass
     days = rule.get("days")
+    day_set = set()
     if isinstance(days, list) and days:
         try:
             day_set = {int(d) for d in days}
         except (TypeError, ValueError):
             day_set = set()
-        if day_set and now.weekday() not in day_set:
-            return False
+    # Starttag des Zeitplans: Bei einem Zeitfenster über Mitternacht zählt
+    # nach Mitternacht noch der Vortag - gleiche Starttag-Semantik wie beim
+    # Opening-Hours-Widget (compute_hours_status prüft dafür das gestrige
+    # Fenster mit).
+    weekday = now.weekday()
     start, end = rule.get("start"), rule.get("end")
     if isinstance(start, str) and isinstance(end, str) and start and end:
         try:
@@ -427,11 +431,13 @@ def is_item_active(key: str, config: dict, now: datetime | None = None) -> bool:
                 if not (s <= t <= e):
                     return False
             else:  # Zeitfenster über Mitternacht, z.B. 22:00–02:00
+                if t <= e:
+                    weekday = (weekday - 1) % 7
                 if not (t >= s or t <= e):
                     return False
         except (ValueError, TypeError):
             pass
-    return True
+    return not day_set or weekday in day_set
 
 
 def allowed_file(filename: str) -> bool:
