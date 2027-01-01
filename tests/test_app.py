@@ -288,6 +288,76 @@ class ScheduleAndMediaTests(Base):
         self.assertTrue(mod.is_item_active("x", {"item_schedule": {"x": {"expires": "2026-01-02"}}}, now))
 
 
+class ItemScheduleOvernightTests(unittest.TestCase):
+    """Regressionstests für Overnight-Zeitfenster in is_item_active().
+
+    Ein Fenster wie Fr 22:00–02:00 gehört komplett zum Starttag Freitag –
+    auch der Teil nach Mitternacht (Sa 01:00). Das Opening-Hours-Widget
+    (compute_hours_status) verwendet dieselbe Starttag-Semantik.
+    """
+
+    @staticmethod
+    def active(rule, dt):
+        cfg = {"item_schedule": {"x": rule}}
+        return mod.is_item_active("x", cfg, dt)
+
+    def test_overnight_window_uses_start_day(self):
+        rule = {"days": [4], "start": "22:00", "end": "02:00"}
+        self.assertTrue(self.active(rule, datetime(2027, 1, 1, 23, 0)))   # Fr 23:00
+        self.assertTrue(self.active(rule, datetime(2027, 1, 2, 1, 0)))    # Sa 01:00 (Starttag Fr)
+        self.assertFalse(self.active(rule, datetime(2027, 1, 1, 1, 0)))   # Fr 01:00 (Starttag Do)
+        self.assertFalse(self.active(rule, datetime(2027, 1, 3, 1, 0)))   # So 01:00 (Starttag Sa)
+
+    def test_overnight_window_sunday_to_monday_rollover(self):
+        rule = {"days": [6], "start": "22:00", "end": "02:00"}
+        self.assertTrue(self.active(rule, datetime(2027, 1, 3, 23, 0)))   # So 23:00
+        self.assertTrue(self.active(rule, datetime(2027, 1, 4, 1, 0)))    # Mo 01:00 (Starttag So)
+        self.assertFalse(self.active(rule, datetime(2027, 1, 3, 1, 0)))   # So 01:00 (Starttag Sa)
+        self.assertFalse(self.active(rule, datetime(2027, 1, 5, 1, 0)))   # Di 01:00 (Starttag Mo)
+
+    def test_overnight_window_boundaries_inclusive_and_start_day(self):
+        rule_fr = {"days": [4], "start": "22:00", "end": "02:00"}
+        rule_th = {"days": [3], "start": "22:00", "end": "02:00"}
+        # Ende ist inklusiv und gehört noch zum Starttag
+        self.assertTrue(self.active(rule_fr, datetime(2027, 1, 2, 2, 0)))   # Sa 02:00 == end
+        self.assertFalse(self.active(rule_fr, datetime(2027, 1, 2, 2, 1)))  # Sa 02:01
+        self.assertFalse(self.active(rule_fr, datetime(2027, 1, 1, 2, 0)))  # Fr 02:00 (Starttag Do)
+        self.assertTrue(self.active(rule_th, datetime(2027, 1, 1, 2, 0)))   # Fr 02:00 (Starttag Do)
+        # Beginn ist inklusiv und gehört zum heutigen Tag
+        self.assertTrue(self.active(rule_fr, datetime(2027, 1, 1, 22, 0)))  # Fr 22:00 == start
+        self.assertFalse(self.active(rule_fr, datetime(2026, 12, 31, 22, 0)))  # Do 22:00
+
+    def test_overnight_window_without_day_restriction(self):
+        for rule in ({"start": "22:00", "end": "02:00"},
+                     {"days": [], "start": "22:00", "end": "02:00"}):
+            self.assertTrue(self.active(rule, datetime(2027, 1, 2, 1, 0)))   # Sa 01:00
+            self.assertTrue(self.active(rule, datetime(2027, 1, 1, 23, 0)))  # Fr 23:00
+            self.assertFalse(self.active(rule, datetime(2027, 1, 2, 3, 0)))  # Sa 03:00
+
+    def test_non_overnight_window_unchanged(self):
+        rule = {"days": [4], "start": "09:00", "end": "17:00"}
+        self.assertTrue(self.active(rule, datetime(2027, 1, 1, 9, 0)))    # Fr 09:00 == start
+        self.assertTrue(self.active(rule, datetime(2027, 1, 1, 17, 0)))   # Fr 17:00 == end
+        self.assertFalse(self.active(rule, datetime(2027, 1, 1, 8, 59)))
+        self.assertFalse(self.active(rule, datetime(2027, 1, 1, 17, 1)))
+        self.assertFalse(self.active(rule, datetime(2027, 1, 2, 12, 0)))  # Sa 12:00
+        self.assertTrue(self.active({"days": [4]}, datetime(2027, 1, 1, 0, 0)))   # ganztägig Fr
+        self.assertFalse(self.active({"days": [4]}, datetime(2027, 1, 2, 0, 0)))  # ganztägig Sa
+
+    def test_expiry_dates_unchanged_for_overnight_window(self):
+        rule = {"days": [4], "start": "22:00", "end": "02:00", "expires": "2027-01-01"}
+        self.assertTrue(self.active(rule, datetime(2027, 1, 1, 23, 0)))   # Ablaufdatum selbst: aktiv
+        self.assertFalse(self.active(rule, datetime(2027, 1, 2, 1, 0)))  # Sa 01:00: Datum > expires
+        rule_ok = {"days": [4], "start": "22:00", "end": "02:00", "expires": "2027-01-02"}
+        self.assertTrue(self.active(rule_ok, datetime(2027, 1, 2, 1, 0)))
+
+    def test_corrupt_overnight_schedule_does_not_crash(self):
+        for rule in ({"days": ["kaputt"], "start": "22:00", "end": "02:00"},
+                     {"days": [4], "start": "25:99", "end": "x"},
+                     {"days": "4", "start": "22:00", "end": "02:00"}):
+            self.assertIsInstance(self.active(rule, datetime(2027, 1, 2, 1, 0)), bool)
+
+
 class PwaTests(Base):
     def test_manifest_and_service_worker_are_served(self):
         res = self.client.get("/manifest.webmanifest")
